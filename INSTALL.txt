@@ -1,0 +1,14 @@
+Copy these into your "softeng" project (say Yes to replace when asked):
+
+  src/app/_layout.tsx        -> softeng/src/app/_layout.tsx      (replaces the starter file)
+  src/app/index.tsx          -> softeng/src/app/index.tsx        (replaces the starter file)
+  src/components/PuvApp.js   -> softeng/src/components/PuvApp.js (new file)
+  server/                    -> put NEXT TO the softeng folder (not inside it)
+
+Do NOT replace your package.json. Instead, in the softeng folder run:
+  npm install socket.io-client html5-qrcode
+  npx expo start --web
+
+Backend: import server/schema.sql in phpMyAdmin, then in the server folder run:
+  npm install
+  npm start

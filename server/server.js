@@ -1,0 +1,407 @@
+// Student PUV Reservation System: backend v0.2 (Express + MySQL + Socket.IO)
+const express = require('express'), http = require('http'), cors = require('cors'), mysql = require('mysql2/promise');
+const bcrypt = require('bcryptjs'), jwt = require('jsonwebtoken'), { Server } = require('socket.io');
+const SECRET = process.env.JWT_SECRET || 'dev-secret-change-me', DISCOUNT = 0.2, SPEED_KMH = 25; // assumptions; ETA uses average speed
+const pool = mysql.createPool({ host: process.env.DB_HOST || 'localhost', user: process.env.DB_USER || 'root',
+  password: process.env.DB_PASS || '', database: process.env.DB_NAME || 'puv_reservation' });
+const q = async (sql, p = []) => (await pool.query(sql, p))[0];
+const app = express(); app.use(cors()); app.use(express.json());
+const server = http.createServer(app), io = new Server(server, { cors: { origin: '*' } });
+
+// ---- Sprint 4 rules: discount verification, 10-minute seat hold, daily trips -----------------------------------
+const HOLD_SEC = 600; // an unpaid ("Reserved") seat is held for 10 minutes, then released
+const rateOf = async id => ((await q('SELECT discount_status FROM users WHERE id=?', [id]))[0] || {}).discount_status === 'approved' ? DISCOUNT : 0; // the 20% discount applies ONLY to admin-approved students
+async function expireUnpaid() { // frees every seat reserved but not paid within HOLD_SEC. Also called before seat/trip/payment lookups, so a stale hold can never block a seat.
+  const rows = await q(`SELECT id, trip_id FROM reservations WHERE status='Reserved' AND created_at <= NOW() - INTERVAL ? SECOND`, [HOLD_SEC]);
+  if (!rows.length) return;
+  const ids = rows.map(r => r.id);
+  await q(`UPDATE reservations SET status='Cancelled', cancel_reason='expired' WHERE id IN (?) AND status='Reserved'`, [ids]);
+  await q(`UPDATE payments SET status='Expired' WHERE reservation_id IN (?) AND status='Pending'`, [ids]);
+  [...new Set(rows.map(r => r.trip_id))].forEach(t => io.to('trip:' + t).emit('seats', { tripId: t }));
+}
+async function generateToday() { // DAILY TRIP RESET: yesterday's trips are closed and every active schedule gets a fresh trip for today. UNIQUE(schedule_id, trip_date) makes repeating this harmless.
+  await q(`UPDATE trips SET status='Ended' WHERE trip_date < CURDATE() AND status<>'Ended'`); // also un-sticks a vehicle whose crew forgot to end yesterday's trip
+  const r = await q(`INSERT IGNORE INTO trips(schedule_id,route_id,vehicle_id,depart_time,trip_date) SELECT id,route_id,vehicle_id,depart_time,CURDATE() FROM schedules WHERE active=1`);
+  if (r.affectedRows) io.emit('trips', {});
+}
+
+const sign = u => ({ token: jwt.sign({ id: u.id, role: u.role, name: u.name }, SECRET, { expiresIn: '12h' }), user: { id: u.id, name: u.name, role: u.role } });
+const auth = role => (req, res, next) => {
+  try { req.user = jwt.verify((req.headers.authorization || '').replace('Bearer ', ''), SECRET);
+    if (role && ![].concat(role).includes(req.user.role)) return res.status(403).json({ error: 'Not allowed' }); next();
+  } catch { res.status(401).json({ error: 'Please log in again' }); }
+};
+const crew = auth(['driver', 'conductor']); // drivers AND conductors of a vehicle can use the crew functions
+const wrap = fn => (req, res) => fn(req, res).catch(e => { console.error(e); res.status(500).json({ error: 'Server error' }); });
+const km = (lat1, lng1, lat2, lng2) => { const r = x => x * Math.PI / 180, a = Math.sin(r(lat2 - lat1) / 2) ** 2 +
+  Math.cos(r(lat1)) * Math.cos(r(lat2)) * Math.sin(r(lng2 - lng1) / 2) ** 2; return 12742 * Math.asin(Math.sqrt(a)); };
+
+// Road geometry: the server asks the free OSRM demo server ONCE per route (policy: non-commercial, max 1 request/second),
+// saves it to route-cache.json, and serves it from there. Students' phones never call OSRM, so usage stays tiny.
+const fs = require('fs'), CACHE = __dirname + '/route-cache.json', rk = (a, b, c, d) => `${a},${b},${c},${d}`, sleep = ms => new Promise(r => setTimeout(r, ms));
+const pathKm = p => p.reduce((s, c, i) => i ? s + km(p[i - 1][0], p[i - 1][1], c[0], c[1]) : 0, 0);
+const MIN_FARE = 10; // sample minimum fare (same value as the crew fare calculator)
+const pathOf = r => roads[rk(r.origin_lat, r.origin_lng, r.dest_lat, r.dest_lng)] || Array.from({ length: 101 }, (_, i) => [r.origin_lat + (r.dest_lat - r.origin_lat) * i / 100, r.origin_lng + (r.dest_lng - r.origin_lng) * i / 100]); // straight line until the road is cached
+const along = (path, lat, lng) => { let bd = 1e9, tt = 0, at = 0, total = 0; // nearest point on the road: km from the start, km off the road, total km
+  path.forEach((p, i) => { if (i) tt += km(path[i - 1][0], path[i - 1][1], p[0], p[1]); const d = km(lat, lng, p[0], p[1]); if (d < bd) { bd = d; at = tt; } total = tt; });
+  return { km: at, off: bd, total }; };
+let roads = {}; try { roads = JSON.parse(fs.readFileSync(CACHE, 'utf8')); } catch {}
+async function warmRoads() {
+  for (const r of await q('SELECT origin_lat, origin_lng, dest_lat, dest_lng FROM routes')) {
+    const key = rk(r.origin_lat, r.origin_lng, r.dest_lat, r.dest_lng); if (roads[key]) continue;
+    try {
+      const res = await fetch(`https://router.project-osrm.org/route/v1/driving/${r.origin_lng},${r.origin_lat};${r.dest_lng},${r.dest_lat}?overview=full&geometries=geojson`, { headers: { 'User-Agent': 'student-puv-reservation-thesis/0.4' } });
+      const j = await res.json(); if (j.code !== 'Ok') throw new Error(j.code);
+      const pts = j.routes[0].geometry.coordinates.map(([lng, lat]) => [+lat.toFixed(5), +lng.toFixed(5)]), step = Math.max(1, Math.ceil(pts.length / 600));
+      roads[key] = pts.filter((_, i) => i % step === 0 || i === pts.length - 1); fs.writeFileSync(CACHE, JSON.stringify(roads)); console.log('Road route saved for', key);
+    } catch (e) { console.log('Road routing unavailable (straight line used for now):', e.message); }
+    await sleep(1500);
+  }
+}
+
+// 1.0 Accounts
+app.post('/api/register', wrap(async (req, res) => {
+  const { name, email, pass } = req.body;
+  if (!name || !email || !pass || pass.length < 4) return res.status(400).json({ error: 'Fill all fields (password: 4+ characters).' });
+  if ((await q('SELECT id FROM users WHERE email=?', [email])).length) return res.status(409).json({ error: 'Email already registered.' });
+  const r = await q('INSERT INTO users(name,email,password_hash) VALUES(?,?,?)', [name, email, await bcrypt.hash(pass, 10)]);
+  res.json(sign({ id: r.insertId, name, role: 'student' }));
+}));
+app.post('/api/login', wrap(async (req, res) => {
+  const [u] = await q('SELECT * FROM users WHERE email=?', [req.body.email]);
+  if (!u || !(await bcrypt.compare(req.body.pass || '', u.password_hash))) return res.status(401).json({ error: 'Wrong email or password.' });
+  res.json(sign(u));
+}));
+
+// 1.1 Student discount: NOT automatic. The student applies with school + student ID number, the admin approves (see /api/admin/discounts).
+app.get('/api/me', auth(), wrap(async (req, res) => { const [u] = await q('SELECT discount_status, school, student_id_no FROM users WHERE id=?', [req.user.id]); res.json({ ...u, discount: DISCOUNT }); }));
+app.post('/api/discount/apply', auth('student'), wrap(async (req, res) => {
+  const school = String(req.body.school || '').trim().slice(0, 100), sid = String(req.body.studentId || '').trim().slice(0, 40);
+  if (!school || !sid) return res.status(400).json({ error: 'Enter your school and your student ID number.' });
+  const [me] = await q('SELECT discount_status FROM users WHERE id=?', [req.user.id]);
+  if (['pending', 'approved'].includes(me.discount_status)) return res.status(409).json({ error: 'You already have an application on file.' });
+  if ((await q(`SELECT id FROM users WHERE id<>? AND LOWER(school)=LOWER(?) AND student_id_no=? AND discount_status IN ('pending','approved')`, [req.user.id, school, sid])).length)
+    return res.status(409).json({ error: 'That student ID is already used by another account.' });
+  await q(`UPDATE users SET discount_status='pending', school=?, student_id_no=? WHERE id=?`, [school, sid, req.user.id]); res.json({ ok: true });
+}));
+
+// 2.0 Routes, trips, availability, fare
+app.get('/api/routes', auth(), wrap(async (req, res) => { const rate = await rateOf(req.user.id); // student_fare = price for an approved student, my_fare = what THIS user pays
+  res.json((await q(`SELECT id, origin, destination, vehicle_type, fare, ROUND(fare*?,2) AS student_fare, ROUND(fare*?,2) AS my_fare, origin_lat, origin_lng, dest_lat, dest_lng FROM routes`, [1 - DISCOUNT, 1 - rate])).map(r => ({ ...r, discount: rate, path: roads[rk(r.origin_lat, r.origin_lng, r.dest_lat, r.dest_lng)] || null }))); }));
+app.get('/api/routes/:id/trips', auth(), wrap(async (req, res) => { await expireUnpaid(); res.json(await q(
+  `SELECT t.id, t.depart_time, t.status, v.capacity, (SELECT COUNT(*) FROM reservations r WHERE r.trip_id=t.id AND r.status IN ('Reserved','Paid','Boarded')) AS taken
+   FROM trips t JOIN vehicles v ON v.id=t.vehicle_id WHERE t.route_id=? AND t.trip_date=CURDATE() AND NOT (t.on_demand=1 AND t.status='Ended') ORDER BY t.depart_time`, [req.params.id])); }));
+app.get('/api/trips/:id/seats', auth(), wrap(async (req, res) => {
+  await expireUnpaid();
+  const [t] = await q('SELECT v.capacity FROM trips t JOIN vehicles v ON v.id=t.vehicle_id WHERE t.id=?', [req.params.id]);
+  const taken = (await q(`SELECT seat_no FROM reservations WHERE trip_id=? AND status IN ('Reserved','Paid','Boarded')`, [req.params.id])).map(r => r.seat_no);
+  res.json({ capacity: t.capacity, taken });
+}));
+
+// 3.0 Reservations (fare computed on the server, never trusted from the client)
+app.post('/api/reservations', auth('student'), wrap(async (req, res) => {
+  const { tripId, seat } = req.body, pickup = req.body.pickup;
+  await expireUnpaid(); const rate = await rateOf(req.user.id); // an expired hold must not block the seat; only an approved student gets the discount
+  const [t] = await q(`SELECT t.status, v.capacity, ROUND(r.fare*?,2) AS fare, r.fare AS reg_fare, r.origin_lat, r.origin_lng, r.dest_lat, r.dest_lng FROM trips t JOIN vehicles v ON v.id=t.vehicle_id JOIN routes r ON r.id=t.route_id WHERE t.id=? AND t.trip_date=CURDATE()`, [1 - rate, tripId]);
+  if (!t || t.status === 'Ended') return res.status(400).json({ error: 'Trip not available.' });
+  if (!(seat >= 1 && seat <= t.capacity)) return res.status(400).json({ error: 'Invalid seat.' });
+  let fare = t.fare, pk = null;
+  if (pickup) { // PICKUP reservation: the student boards along the road, so the fare covers only pickup point -> destination. Everything is re-checked here, never trusted from the phone.
+    const lat = +pickup.lat, lng = +pickup.lng;
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return res.status(400).json({ error: 'Invalid pickup location.' });
+    const path = pathOf(t), me = along(path, lat, lng);
+    if (me.off > 0.3) return res.status(400).json({ error: `You are ${me.off.toFixed(1)} km from this route. A pickup must be within 300 m of the route.` });
+    if (t.status === 'Ongoing') {
+      const b = last[tripId];
+      if (!b) return res.status(400).json({ error: 'This bus is not sharing its location yet, so a pickup cannot be reserved.' });
+      if (along(path, b.lat, b.lng).km > me.km - 0.3) return res.status(400).json({ error: 'This bus has already passed (or is about to pass) that point. Choose a later trip.' });
+    }
+    fare = Math.max(MIN_FARE, Math.ceil(t.reg_fare * (Math.max(0, me.total - me.km) / (me.total || 1)) * (1 - rate)));
+    pk = { lat, lng, km: me.km };
+  }
+  let ins; try { ins = await q('INSERT INTO reservations(trip_id,user_id,seat_no,fare,pickup_lat,pickup_lng,pickup_km) VALUES(?,?,?,?,?,?,?)', [tripId, req.user.id, seat, fare, pk && pk.lat, pk && pk.lng, pk && pk.km]); }
+  catch (e) { if (e.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: `Seat ${seat} was just taken. Please pick another.` }); throw e; }
+  io.to('trip:' + tripId).emit('seats', { tripId }); res.json({ ok: true, id: ins.insertId, fare });
+}));
+app.get('/api/reservations', auth('student'), wrap(async (req, res) => { await expireUnpaid(); res.json(await q(
+  `SELECT r.id, r.trip_id, r.seat_no, r.fare, r.status, r.pickup_km, r.cancel_reason, DATE_FORMAT(t.trip_date,'%b %e') AS trip_day,
+    IF(r.status='Reserved', GREATEST(0, ${HOLD_SEC} - TIMESTAMPDIFF(SECOND, r.created_at, NOW())), NULL) AS seconds_left, t.depart_time, t.status AS trip_status, o.origin, o.destination
+   FROM reservations r JOIN trips t ON t.id=r.trip_id JOIN routes o ON o.id=t.route_id WHERE r.user_id=? ORDER BY r.id DESC`, [req.user.id])); }));
+app.delete('/api/reservations/:id', auth('student'), wrap(async (req, res) => {
+  const [r] = await q(`SELECT trip_id FROM reservations WHERE id=? AND user_id=? AND status='Reserved'`, [req.params.id, req.user.id]);
+  if (!r) return res.status(404).json({ error: 'Reservation not found.' });
+  await q(`UPDATE reservations SET status='Cancelled', cancel_reason='user' WHERE id=?`, [req.params.id]);
+  io.to('trip:' + r.trip_id).emit('seats', { tripId: r.trip_id }); res.json({ ok: true });
+}));
+
+// Driver: own trips and trip status (Start / End Trip)
+app.get('/api/driver/trips', crew, wrap(async (req, res) => res.json((await q(
+  `SELECT t.id, t.depart_time, t.status, r.origin, r.destination, r.fare AS route_fare, r.origin_lat o_lat, r.origin_lng o_lng, r.dest_lat d_lat, r.dest_lng d_lng
+   FROM trips t JOIN vehicles v ON v.id=t.vehicle_id JOIN routes r ON r.id=t.route_id WHERE ? IN (v.driver_id, v.conductor_id) AND t.trip_date=CURDATE() AND (t.on_demand=0 OR t.status<>'Ended') ORDER BY t.depart_time`, [req.user.id])).map(t => { const path = roads[rk(t.o_lat, t.o_lng, t.d_lat, t.d_lng)] || null; return { ...t, path, route_km: +(path ? pathKm(path) : km(t.o_lat, t.o_lng, t.d_lat, t.d_lng)).toFixed(1) }; }))));
+app.post('/api/trips/:id/status', crew, wrap(async (req, res) => {
+  if (!['Ongoing', 'Ended'].includes(req.body.status)) return res.status(400).json({ error: 'Bad status.' });
+  if (req.body.status === 'Ongoing') { const [b] = await q(`SELECT o.id FROM trips t JOIN trips o ON o.vehicle_id=t.vehicle_id AND o.status='Ongoing' AND o.id<>t.id WHERE t.id=?`, [req.params.id]);
+    if (b) return res.status(409).json({ error: 'This vehicle already has a trip in progress. End it first.' }); }
+  const r = await q('UPDATE trips t JOIN vehicles v ON v.id=t.vehicle_id SET t.status=? WHERE t.id=? AND ? IN (v.driver_id, v.conductor_id)', [req.body.status, req.params.id, req.user.id]);
+  if (!r.affectedRows) return res.status(404).json({ error: 'Trip not found.' });
+  io.to('trip:' + req.params.id).emit('tripStatus', { tripId: +req.params.id, status: req.body.status }); io.emit('trips', {}); res.json({ ok: true });
+}));
+
+// 5.0 Real-time tracking: driver pushes GPS, server logs it, computes ETA, broadcasts to the trip room
+const last = {}, seen = {};
+io.use((socket, next) => { try { socket.user = jwt.verify(socket.handshake.auth.token, SECRET); next(); } catch { next(new Error('auth')); } });
+io.on('connection', socket => {
+  socket.on('join', tripId => { socket.join('trip:' + tripId); if (last[tripId]) socket.emit('location', last[tripId]); });
+  socket.on('joinCrew', async tripId => { // crew-only room: passenger names and pickup alerts are never broadcast to students
+    if (!['driver', 'conductor'].includes(socket.user.role)) return;
+    const [ok] = await q(`SELECT t.id FROM trips t JOIN vehicles v ON v.id=t.vehicle_id WHERE t.id=? AND ? IN (v.driver_id, v.conductor_id)`, [tripId, socket.user.id]);
+    if (ok) socket.join('crew:' + tripId);
+  });
+  socket.on('gps', async ({ tripId, lat, lng }) => {
+    if (!['driver', 'conductor'].includes(socket.user.role) || typeof lat !== 'number' || typeof lng !== 'number') return;
+    const [t] = await q(`SELECT r.origin_lat, r.origin_lng, r.dest_lat, r.dest_lng FROM trips t JOIN vehicles v ON v.id=t.vehicle_id
+      JOIN routes r ON r.id=t.route_id WHERE t.id=? AND ? IN (v.driver_id, v.conductor_id) AND t.status='Ongoing'`, [tripId, socket.user.id]);
+    if (!t) return;
+    let distKm = km(lat, lng, t.dest_lat, t.dest_lng), total = km(t.origin_lat, t.origin_lng, t.dest_lat, t.dest_lng);
+    const path = roads[rk(t.origin_lat, t.origin_lng, t.dest_lat, t.dest_lng)];
+    if (path) { // distance left ALONG THE ROAD (nearest road point + the rest of the road), so the ETA is realistic
+      let bi = 0, bd = 1e9; path.forEach(([a, b], i) => { const dd = km(lat, lng, a, b); if (dd < bd) { bd = dd; bi = i; } });
+      const seg = from => { let s = 0; for (let i = from; i < path.length - 1; i++) s += km(path[i][0], path[i][1], path[i + 1][0], path[i + 1][1]); return s; };
+      distKm = bd + seg(bi); total = seg(0);
+    }
+    const data = { tripId, lat, lng, distKm: +distKm.toFixed(2), etaMin: Math.ceil(distKm / SPEED_KMH * 60), progress: Math.max(0, Math.min(1, 1 - distKm / total)) };
+    last[tripId] = data; io.to('trip:' + tripId).emit('location', data);
+    await q('INSERT INTO location_logs(trip_id,lat,lng) VALUES(?,?,?)', [tripId, lat, lng]);
+    // Pickup reservations: alert the crew at 2 km and 500 m before each pickup point; if the bus passes it by 1 km and the passenger did not board, release the seat
+    const busKm = along(pathOf(t), lat, lng).km;
+    for (const p of await q(`SELECT x.id, x.seat_no, x.pickup_km, COALESCE(u.name,'Passenger') AS name FROM reservations x LEFT JOIN users u ON u.id=x.user_id WHERE x.trip_id=? AND x.pickup_km IS NOT NULL AND x.status IN ('Reserved','Paid')`, [tripId])) {
+      const gap = p.pickup_km - busKm;
+      if (gap < -1) {
+        await q(`UPDATE reservations SET status='NoShow' WHERE id=? AND status IN ('Reserved','Paid')`, [p.id]);
+        await q(`UPDATE payments SET status='Refund due' WHERE reservation_id=? AND status='Paid'`, [p.id]); // refund rule still to be defined for the thesis
+        io.to('crew:' + tripId).emit('pickupMissed', { seat: p.seat_no, name: p.name }); io.to('trip:' + tripId).emit('seats', { tripId });
+      } else if (gap >= -0.05 && gap <= 0.5 && !seen[p.id + 'c']) { seen[p.id + 'c'] = seen[p.id + 'n'] = 1; io.to('crew:' + tripId).emit('pickupNear', { seat: p.seat_no, name: p.name, gapKm: +gap.toFixed(1), stage: 'arriving' }); }
+      else if (gap > 0.5 && gap <= 2 && !seen[p.id + 'n']) { seen[p.id + 'n'] = 1; io.to('crew:' + tripId).emit('pickupNear', { seat: p.seat_no, name: p.name, gapKm: +gap.toFixed(1), stage: 'near' }); }
+    }
+  });
+});
+
+
+// 4.0 Payment and e-ticket. SANDBOX: simulates a gateway's test mode. A real provider (e.g. PayMongo test keys) would replace
+// /checkout with its API call and /sandbox with its webhook; the reservation/ticket logic below stays the same.
+const crypto = require('crypto'), QRCode = require('qrcode');
+const sig = id => crypto.createHmac('sha256', SECRET).update('ticket' + id).digest('hex').slice(0, 10);
+app.post('/api/payments/checkout', auth('student'), wrap(async (req, res) => {
+  const method = ['GCash', 'QR Ph'].includes(req.body.method) ? req.body.method : 'GCash';
+  await expireUnpaid();
+  const [r] = await q(`SELECT id, fare FROM reservations WHERE id=? AND user_id=? AND status='Reserved'`, [req.body.reservationId, req.user.id]);
+  if (!r) return res.status(404).json({ error: 'Reservation not found, already paid, or expired (unpaid seats are released after 10 minutes).' });
+  const reference = 'SBX-' + crypto.randomBytes(5).toString('hex').toUpperCase();
+  await q(`INSERT INTO payments(reservation_id,amount,method,reference,status) VALUES(?,?,?,?,'Pending')
+    ON DUPLICATE KEY UPDATE amount=VALUES(amount), method=VALUES(method), reference=VALUES(reference), status='Pending'`, [r.id, r.fare, method, reference]);
+  const qr = method === 'QR Ph' ? await QRCode.toDataURL(`PUV-SANDBOX|${reference}|${r.fare}`, { width: 260, margin: 1 }) : null; // sandbox QR Ph code
+  res.json({ reference, amount: r.fare, method, qr });
+}));
+app.post('/api/payments/sandbox/:ref', auth('student'), wrap(async (req, res) => { // stands in for the gateway's result callback
+  await expireUnpaid();
+  const [p] = await q(`SELECT p.id, p.reservation_id FROM payments p JOIN reservations x ON x.id=p.reservation_id WHERE p.reference=? AND x.user_id=? AND p.status IN ('Pending','Expired')`, [req.params.ref, req.user.id]);
+  if (!p) return res.status(404).json({ error: 'Payment not found.' });
+  if (req.body.result !== 'success') { await q(`UPDATE payments SET status='Failed' WHERE id=?`, [p.id]); return res.json({ ok: false }); }
+  const u = await q(`UPDATE reservations SET status='Paid' WHERE id=? AND status='Reserved'`, [p.reservation_id]); // no rows changed = the 10-minute hold already ran out
+  if (!u.affectedRows) { await q(`UPDATE payments SET status='Refund due' WHERE id=?`, [p.id]); return res.status(409).json({ error: 'This reservation expired before the payment finished, so the seat was released. The payment is marked for refund.' }); }
+  await q(`UPDATE payments SET status='Paid' WHERE id=?`, [p.id]); res.json({ ok: true });
+}));
+app.get('/api/reservations/:id/ticket', auth('student'), wrap(async (req, res) => {
+  const [r] = await q(`SELECT id FROM reservations WHERE id=? AND user_id=? AND status IN ('Paid','Boarded')`, [req.params.id, req.user.id]);
+  if (!r) return res.status(404).json({ error: 'No e-ticket yet. Complete payment first.' });
+  const code = `${r.id}.${sig(r.id)}`; res.json({ code, qr: await QRCode.toDataURL(code, { width: 300, margin: 1 }) });
+}));
+// Driver: validate a scanned ticket (signature + must belong to this driver's ongoing trip + single use) and list passengers
+app.post('/api/tickets/validate', crew, wrap(async (req, res) => {
+  const [idStr, sg] = String(req.body.code || '').trim().split('.'), id = +idStr;
+  if (!id || sg !== sig(id)) return res.status(400).json({ error: 'Invalid ticket.' });
+  const [r] = await q(`SELECT x.status, x.seat_no, u.name FROM reservations x JOIN users u ON u.id=x.user_id JOIN trips t ON t.id=x.trip_id
+    JOIN vehicles v ON v.id=t.vehicle_id WHERE x.id=? AND ? IN (v.driver_id, v.conductor_id) AND t.status='Ongoing'`, [id, req.user.id]);
+  if (!r) return res.status(400).json({ error: 'This ticket is not for your ongoing trip.' });
+  if (r.status === 'Boarded') return res.status(409).json({ error: `${r.name} already boarded (ticket already used).` });
+  if (r.status !== 'Paid') return res.status(400).json({ error: 'Ticket is unpaid or cancelled.' });
+  await q(`UPDATE reservations SET status='Boarded' WHERE id=?`, [id]); res.json({ name: r.name, seat_no: r.seat_no });
+}));
+app.get('/api/trips/:id/passengers', crew, wrap(async (req, res) => res.json(await q( // everyone currently occupying or holding a seat (app + walk-in)
+  `SELECT x.id, x.seat_no, x.status, x.source, x.fare, x.pickup_km, COALESCE(u.name,'Walk-in') AS name FROM reservations x LEFT JOIN users u ON u.id=x.user_id
+   JOIN trips t ON t.id=x.trip_id JOIN vehicles v ON v.id=t.vehicle_id WHERE x.trip_id=? AND ? IN (v.driver_id, v.conductor_id) AND x.status IN ('Reserved','Paid','Boarded') ORDER BY x.seat_no`, [req.params.id, req.user.id]))));
+app.post('/api/trips/:id/walkin', crew, wrap(async (req, res) => { // crew marks one OR SEVERAL seats occupied by passengers who are not using the app (also while moving)
+  const seats = [...new Set([].concat(req.body.seats || req.body.seat || []).map(Number))], fare = +req.body.fare;
+  const [t] = await q(`SELECT v.capacity FROM trips t JOIN vehicles v ON v.id=t.vehicle_id WHERE t.id=? AND ? IN (v.driver_id, v.conductor_id) AND t.status<>'Ended'`, [req.params.id, req.user.id]);
+  if (!t) return res.status(404).json({ error: 'Trip not found.' });
+  if (!seats.length || seats.some(n => !(n >= 1 && n <= t.capacity)) || !(fare > 0)) return res.status(400).json({ error: 'Invalid seats or fare.' });
+  const c = await pool.getConnection(); // all seats are saved together, or none (if one was just taken)
+  try {
+    await c.beginTransaction();
+    for (const n of seats) {
+      const [ins] = await c.query(`INSERT INTO reservations(trip_id,user_id,seat_no,fare,status,source) VALUES(?,NULL,?,?,'Boarded','walkin')`, [req.params.id, n, fare]);
+      await c.query(`INSERT INTO payments(reservation_id,amount,method,reference,status) VALUES(?,?,'Cash',?,'Paid')`, [ins.insertId, fare, 'CASH-' + ins.insertId]);
+    }
+    await c.commit();
+  } catch (e) { await c.rollback(); if (e.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: 'One of those seats was just taken. Seats refreshed, please pick again.' }); throw e; }
+  finally { c.release(); }
+  io.to('trip:' + req.params.id).emit('seats', { tripId: +req.params.id }); res.json({ ok: true, count: seats.length });
+}));
+app.post('/api/reservations/:id/crew', crew, wrap(async (req, res) => { // crew: mark a paid passenger as boarded, or free the seat when a passenger gets off
+  const [r] = await q(`SELECT x.trip_id, x.status FROM reservations x JOIN trips t ON t.id=x.trip_id JOIN vehicles v ON v.id=t.vehicle_id
+    WHERE x.id=? AND ? IN (v.driver_id, v.conductor_id) AND x.status IN ('Reserved','Paid','Boarded')`, [req.params.id, req.user.id]);
+  if (!r) return res.status(404).json({ error: 'Passenger not found.' });
+  const next = req.body.action === 'alight' ? 'Alighted' : req.body.action === 'board' && r.status === 'Paid' ? 'Boarded' : null;
+  if (!next) return res.status(400).json({ error: 'Action not allowed.' });
+  await q('UPDATE reservations SET status=? WHERE id=?', [next, req.params.id]);
+  io.to('trip:' + r.trip_id).emit('seats', { tripId: r.trip_id }); res.json({ ok: true });
+}));
+
+// 6.0 Administrator: reports, booking/payment monitoring, fares, trip schedules
+const admin = auth('admin');
+app.get('/api/admin/overview', admin, wrap(async (_, res) => { // data for the admin dashboard cards, revenue chart, utilization, upcoming departures
+  const [c] = await q(`SELECT
+    (SELECT COUNT(*) FROM reservations WHERE DATE(created_at)=CURDATE() AND status NOT IN ('Cancelled','NoShow')) AS today_booked,
+    (SELECT COUNT(*) FROM reservations WHERE status='Boarded') AS boarded,
+    (SELECT COUNT(*) FROM reservations WHERE status='Reserved') AS unpaid,
+    (SELECT COALESCE(SUM(amount),0) FROM payments WHERE status='Paid') AS revenue,
+    (SELECT COUNT(*) FROM reservations WHERE status NOT IN ('Cancelled','NoShow')) AS booked,
+    (SELECT COALESCE(SUM(v.capacity),0) FROM trips t JOIN vehicles v ON v.id=t.vehicle_id) AS seats`);
+  const days = await q(`SELECT DATE_FORMAT(DATE(created_at),'%b %e') AS d, SUM(amount) AS total FROM payments
+    WHERE status='Paid' AND created_at >= CURDATE() - INTERVAL 6 DAY GROUP BY DATE(created_at) ORDER BY DATE(created_at)`);
+  const upcoming = await q(`SELECT t.id, t.depart_time, t.status, r.origin, r.destination, v.capacity,
+    (SELECT COUNT(*) FROM reservations x WHERE x.trip_id=t.id AND x.status IN ('Reserved','Paid','Boarded')) AS booked
+    FROM trips t JOIN routes r ON r.id=t.route_id JOIN vehicles v ON v.id=t.vehicle_id WHERE t.status<>'Ended' AND t.trip_date=CURDATE() ORDER BY t.depart_time LIMIT 6`);
+  res.json({ ...c, days, upcoming });
+}));
+app.get('/api/admin/report', admin, wrap(async (_, res) => res.json(await q(
+  `SELECT r.id, r.origin, r.destination,
+    (SELECT COUNT(*) FROM trips t WHERE t.route_id=r.id) AS trips,
+    (SELECT COALESCE(SUM(v.capacity),0) FROM trips t JOIN vehicles v ON v.id=t.vehicle_id WHERE t.route_id=r.id) AS seats,
+    (SELECT COUNT(*) FROM reservations x JOIN trips t ON t.id=x.trip_id WHERE t.route_id=r.id AND x.status NOT IN ('Cancelled','NoShow')) AS booked,
+    (SELECT COUNT(*) FROM reservations x JOIN trips t ON t.id=x.trip_id WHERE t.route_id=r.id AND x.status='Boarded') AS boarded,
+    (SELECT COALESCE(SUM(p.amount),0) FROM payments p JOIN reservations x ON x.id=p.reservation_id JOIN trips t ON t.id=x.trip_id WHERE t.route_id=r.id AND p.status='Paid') AS revenue
+   FROM routes r`))));
+app.get('/api/admin/reservations', admin, wrap(async (_, res) => res.json(await q(
+  `SELECT x.id, COALESCE(u.name,'Walk-in') AS name, o.origin, o.destination, t.depart_time, DATE_FORMAT(t.trip_date,'%b %e') AS trip_day, x.cancel_reason, x.seat_no, x.fare, x.status, p.method, p.status AS pay_status, p.reference
+   FROM reservations x LEFT JOIN users u ON u.id=x.user_id JOIN trips t ON t.id=x.trip_id JOIN routes o ON o.id=t.route_id
+   LEFT JOIN payments p ON p.reservation_id=x.id ORDER BY x.id DESC LIMIT 100`))));
+app.put('/api/admin/routes/:id', admin, wrap(async (req, res) => {
+  const fare = +req.body.fare; if (!(fare > 0)) return res.status(400).json({ error: 'Enter a valid fare.' });
+  await q('UPDATE routes SET fare=? WHERE id=?', [fare, req.params.id]); res.json({ ok: true });
+}));
+app.post('/api/admin/trips', admin, wrap(async (req, res) => {
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(req.body.time || '')) return res.status(400).json({ error: 'Time must be HH:MM (24-hour).' });
+  const [v] = await q('SELECT vehicle_id FROM vehicle_routes WHERE route_id=? LIMIT 1', [req.body.routeId]);
+  if (!v) return res.status(400).json({ error: 'No vehicle is approved for this route yet (Vehicles tab).' });
+  try { await q('INSERT INTO schedules(route_id,vehicle_id,depart_time) VALUES(?,?,?)', [req.body.routeId, v.vehicle_id, req.body.time]); }
+  catch (e) { if (e.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: 'That departure time already exists for this route.' }); throw e; }
+  await generateToday(); res.json({ ok: true }); // the time repeats every day; today's trip is created right away
+}));
+
+// Student discount review (Process 6.0): approve, reject or revoke
+app.get('/api/admin/discounts', admin, wrap(async (_, res) => res.json(await q(
+  `SELECT id, name, email, school, student_id_no, discount_status FROM users WHERE role='student' AND discount_status<>'none'
+   ORDER BY FIELD(discount_status,'pending','approved','rejected'), id DESC LIMIT 100`))));
+app.put('/api/admin/discounts/:id', admin, wrap(async (req, res) => {
+  const r = await q(`UPDATE users SET discount_status=? WHERE id=? AND role='student' AND discount_status<>'none'`, [req.body.approved ? 'approved' : 'rejected', req.params.id]);
+  if (!r.affectedRows) return res.status(404).json({ error: 'Application not found.' }); res.json({ ok: true });
+}));
+
+// Option B: the admin sets up crew, vehicles and approved routes; the crew starts trips "now" only on routes approved for their vehicle.
+app.get('/api/crew/routes', crew, wrap(async (req, res) => res.json(await q(
+  `SELECT r.id AS route_id, r.origin, r.destination, r.vehicle_type, v.id AS vehicle_id, v.plate FROM vehicle_routes vr JOIN vehicles v ON v.id=vr.vehicle_id
+   JOIN routes r ON r.id=vr.route_id WHERE ? IN (v.driver_id, v.conductor_id) ORDER BY v.id, r.origin`, [req.user.id]))));
+app.post('/api/crew/trips', crew, wrap(async (req, res) => { // "Start a trip now": vehicles usually leave when full, not at a fixed time
+  const { vehicleId, routeId } = req.body;
+  const [ok] = await q(`SELECT v.id FROM vehicles v JOIN vehicle_routes vr ON vr.vehicle_id=v.id WHERE v.id=? AND vr.route_id=? AND ? IN (v.driver_id, v.conductor_id)`, [vehicleId, routeId, req.user.id]);
+  if (!ok) return res.status(403).json({ error: 'This vehicle is not approved for that route.' });
+  const [busy] = await q(`SELECT id FROM trips WHERE vehicle_id=? AND status='Ongoing'`, [vehicleId]);
+  if (busy) return res.status(409).json({ error: 'This vehicle already has a trip in progress. End it first.' });
+  const r = await q(`INSERT INTO trips(route_id,vehicle_id,depart_time,trip_date,status,on_demand) VALUES(?,?,CURTIME(),CURDATE(),'Ongoing',1)`, [routeId, vehicleId]);
+  io.emit('trips', { routeId: +routeId }); res.json({ id: r.insertId });
+}));
+app.get('/api/admin/crew', admin, wrap(async (_, res) => res.json(await q(`SELECT id, name, email, role FROM users WHERE role IN ('driver','conductor') ORDER BY name`))));
+app.post('/api/admin/crew', admin, wrap(async (req, res) => {
+  const { name, email, pass } = req.body, role = req.body.role === 'conductor' ? 'conductor' : 'driver';
+  if (!name || !email || !pass || pass.length < 4) return res.status(400).json({ error: 'Fill name, email and a password of 4+ characters.' });
+  if ((await q('SELECT id FROM users WHERE email=?', [email])).length) return res.status(409).json({ error: 'Email already registered.' });
+  await q('INSERT INTO users(name,email,password_hash,role) VALUES(?,?,?,?)', [name, email, await bcrypt.hash(pass, 10), role]); res.json({ ok: true });
+}));
+app.get('/api/admin/vehicles', admin, wrap(async (_, res) => {
+  const vs = await q(`SELECT v.id, v.plate, v.capacity, v.driver_id, v.conductor_id, d.name AS driver_name, c.name AS conductor_name FROM vehicles v
+    LEFT JOIN users d ON d.id=v.driver_id LEFT JOIN users c ON c.id=v.conductor_id ORDER BY v.id`);
+  const vr = await q('SELECT vehicle_id, route_id FROM vehicle_routes');
+  res.json(vs.map(x => ({ ...x, routes: vr.filter(y => y.vehicle_id === x.id).map(y => y.route_id) })));
+}));
+app.post('/api/admin/vehicles', admin, wrap(async (req, res) => {
+  const plate = String(req.body.plate || '').trim().toUpperCase(), cap = +req.body.capacity;
+  if (!plate || !(cap >= 1 && cap <= 60)) return res.status(400).json({ error: 'Enter a plate number and a seat count (1-60).' });
+  try { await q('INSERT INTO vehicles(plate,capacity) VALUES(?,?)', [plate, cap]); } catch (e) { if (e.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: 'That plate number already exists.' }); throw e; }
+  res.json({ ok: true });
+}));
+app.put('/api/admin/vehicles/:id', admin, wrap(async (req, res) => { // assign driver and/or conductor (null = nobody)
+  const d = req.body.driver_id || null, c = req.body.conductor_id || null, has = async (id, role) => !id || (await q('SELECT id FROM users WHERE id=? AND role=?', [id, role])).length > 0;
+  if (!(await has(d, 'driver')) || !(await has(c, 'conductor'))) return res.status(400).json({ error: 'Pick a driver for the driver slot and a conductor for the conductor slot.' });
+  await q('UPDATE vehicles SET driver_id=?, conductor_id=? WHERE id=?', [d, c, req.params.id]); res.json({ ok: true });
+}));
+app.put('/api/admin/vehicles/:id/routes/:rid', admin, wrap(async (req, res) => { // approve / remove a route for a vehicle
+  if (req.body.approved) await q('INSERT IGNORE INTO vehicle_routes(vehicle_id,route_id) VALUES(?,?)', [req.params.id, req.params.rid]);
+  else await q('DELETE FROM vehicle_routes WHERE vehicle_id=? AND route_id=?', [req.params.id, req.params.rid]);
+  res.json({ ok: true });
+}));
+async function ensureTerminals() { // list of terminals for the admin route picker. Created automatically from existing routes, so no re-import is needed.
+  await q(`CREATE TABLE IF NOT EXISTS terminals (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(80) NOT NULL UNIQUE, lat DOUBLE NOT NULL, lng DOUBLE NOT NULL)`);
+  await q(`INSERT IGNORE INTO terminals(name,lat,lng) SELECT origin, origin_lat, origin_lng FROM routes UNION SELECT destination, dest_lat, dest_lng FROM routes`);
+}
+const geoCache = new Map(); let lastGeo = 0;
+app.get('/api/admin/geocode', admin, wrap(async (req, res) => { // free OSM Nominatim place search. Policy: only when the admin taps Search (no autocomplete), max 1 request/second, identifying User-Agent, results cached.
+  const text = String(req.query.q || '').trim().slice(0, 100), key = text.toLowerCase();
+  if (text.length < 3) return res.json([]);
+  if (geoCache.has(key)) return res.json(geoCache.get(key));
+  const wait = lastGeo + 1100 - Date.now(); if (wait > 0) await sleep(wait); lastGeo = Date.now();
+  try {
+    const r = await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&countrycodes=ph&q=${encodeURIComponent(text)}`, { headers: { 'User-Agent': 'student-puv-reservation-thesis/0.4 (school project)' } });
+    if (!r.ok) throw new Error('status ' + r.status);
+    const out = (await r.json()).map(x => ({ name: x.display_name, lat: +x.lat, lng: +x.lon })); geoCache.set(key, out); res.json(out);
+  } catch (e) { console.log('Place search failed:', e.message); res.status(502).json({ error: 'Place search is unavailable right now. Drag the pin on the map instead.' }); }
+}));
+app.get('/api/admin/terminals', admin, wrap(async (_, res) => res.json(await q('SELECT id, name, lat, lng FROM terminals ORDER BY name'))));
+app.post('/api/admin/terminals', admin, wrap(async (req, res) => {
+  const name = String(req.body.name || '').trim(), lat = +req.body.lat, lng = +req.body.lng;
+  if (!name || req.body.lat == null || req.body.lng == null || !Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return res.status(400).json({ error: 'Enter a name and click the map to place the terminal.' });
+  try { await q('INSERT INTO terminals(name,lat,lng) VALUES(?,?,?)', [name, lat, lng]); } catch (e) { if (e.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: 'A terminal with that name already exists.' }); throw e; }
+  res.json({ ok: true });
+}));
+app.post('/api/admin/routes', admin, wrap(async (req, res) => { // a route = origin terminal + destination terminal + vehicle type + fare (coordinates come from the terminals)
+  const fare = +req.body.fare, [o] = await q('SELECT * FROM terminals WHERE id=?', [req.body.originId]), [d] = await q('SELECT * FROM terminals WHERE id=?', [req.body.destinationId]);
+  if (!o || !d || !(fare > 0)) return res.status(400).json({ error: 'Pick an origin, a destination and enter the fare.' });
+  if (o.id === d.id) return res.status(400).json({ error: 'Origin and destination must be different.' });
+  const type = ['Jeepney', 'UV Express', 'Bus'].includes(req.body.vehicle_type) ? req.body.vehicle_type : 'Jeepney';
+  if ((await q('SELECT id FROM routes WHERE origin=? AND destination=? AND vehicle_type=?', [o.name, d.name, type])).length) return res.status(409).json({ error: 'That route already exists.' });
+  const r = await q('INSERT INTO routes(origin,destination,vehicle_type,fare,origin_lat,origin_lng,dest_lat,dest_lng) VALUES(?,?,?,?,?,?,?,?)', [o.name, d.name, type, fare, o.lat, o.lng, d.lat, d.lng]);
+  warmRoads().catch(() => {}); // fetch and cache the road path for the new route (one free OSRM request)
+  res.json({ ok: true, id: r.insertId });
+}));
+
+// Demo data on first run. Coordinates are approximate and fares are samples: replace with your real data.
+async function seed() {
+  if ((await q('SELECT id FROM users LIMIT 1')).length) return;
+  const h = await bcrypt.hash('1234', 10);
+  await q(`INSERT INTO users(name,email,password_hash,role) VALUES ('Demo Student','student@mdc.edu.ph',?, 'student'), ('Demo Driver','driver@mdc.edu.ph',?, 'driver'), ('Demo Admin','admin@mdc.edu.ph',?, 'admin'), ('Demo Conductor','conductor@mdc.edu.ph',?, 'conductor'), ('New Student (not verified)','newstudent@mdc.edu.ph',?, 'student')`, [h, h, h, h, h]);
+  await q(`UPDATE users SET discount_status='approved', school='Demo School', student_id_no='DEMO-0001' WHERE email='student@mdc.edu.ph'`); // demo student is already verified; newstudent@ shows the apply -> approve flow
+  const [drv] = await q(`SELECT id FROM users WHERE role='driver'`), [cnd] = await q(`SELECT id FROM users WHERE role='conductor'`);
+  const R = [['Zamboanguita', 'Dumaguete (MDC)', 'UV Express', 60, 9.109, 123.199], ['Dauin', 'Dumaguete (MDC)', 'Jeepney', 35, 9.193, 123.263],
+    ['Sibulan', 'Dumaguete (MDC)', 'Jeepney', 25, 9.357, 123.285], ['Valencia', 'Dumaguete (MDC)', 'UV Express', 30, 9.281, 123.253]];
+  for (const [i, [o, d, type, fare, lat, lng]] of R.entries()) {
+    const rr = await q('INSERT INTO routes(origin,destination,vehicle_type,fare,origin_lat,origin_lng,dest_lat,dest_lng) VALUES(?,?,?,?,?,?,9.2985,123.2995)', [o, d, type, fare, lat, lng]);
+    const vv = await q('INSERT INTO vehicles(plate,capacity,driver_id,conductor_id) VALUES(?,14,?,?)', ['DEMO-00' + (i + 1), drv.id, cnd.id]);
+    await q('INSERT INTO vehicle_routes(vehicle_id,route_id) VALUES(?,?)', [vv.insertId, rr.insertId]);
+    for (const time of ['06:30', '07:30', '12:00', '16:30']) await q('INSERT INTO schedules(route_id,vehicle_id,depart_time) VALUES(?,?,?)', [rr.insertId, vv.insertId, time]);
+  }
+  console.log('Demo data created.');
+}
+seed().then(ensureTerminals).then(generateToday).then(() => {
+  server.listen(4000, () => console.log('API + Socket.IO on http://localhost:4000')); warmRoads();
+  setInterval(() => { expireUnpaid().catch(e => console.error('expire:', e.message)); generateToday().catch(e => console.error('daily trips:', e.message)); }, 30000); // releases unpaid seats and rolls to a new day
+}).catch(e => { console.error('Start-up failed. Is MySQL running and schema.sql imported?', e.message); process.exit(1); });
