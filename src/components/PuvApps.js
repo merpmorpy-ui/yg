@@ -40,6 +40,35 @@ function ConfirmLink({ label, onConfirm }) { // two taps, so nothing is deleted 
   return <Link danger t={ask ? `Tap again: ${label}` : label} onPress={() => { if (ask) { setAsk(false); onConfirm(); } else setAsk(true); }} />;
 }
 
+// ---- seat maps: each vehicle type has its own arrangement, drawn from the front (driver) to the back
+const VT = ['Jeepney', 'UV Express', 'Bus'], PRESETS = { Jeepney: [14, 16, 18, 22], 'UV Express': [12, 14, 16], Bus: [30, 40, 50] };
+const nth = i => i + (i % 100 >= 11 && i % 100 <= 13 ? 'th' : ({ 1: 'st', 2: 'nd', 3: 'rd' }[i % 10] || 'th'));
+function buildRows(type, n) { // cells: seat object | 'gap' (aisle) | 'driver' | null (empty). Seats are numbered from the front.
+  const rows = []; let k = 0;
+  const seat = (side, pos, row) => (k < n ? { n: ++k, side, pos, row } : null);
+  if (type === 'Jeepney') { // two long benches facing each other, entrance at the back
+    const left = Math.ceil(n / 2); rows.push(['driver', 'gap', null]);
+    for (let i = 1; i <= left; i++) rows.push([{ n: i, side: 'left', pos: 'bench', row: i }, 'gap', left + i <= n ? { n: left + i, side: 'right', pos: 'bench', row: i } : null]);
+    return { rows, back: 'BACK · ENTRANCE' };
+  }
+  if (type === 'Bus') { rows.push(['driver', null, 'gap', null]); for (let r = 1; k < n; r++) rows.push([seat('left', 'window', r), seat('left', 'aisle', r), 'gap', seat('right', 'aisle', r), seat('right', 'window', r)]); return { rows, back: 'BACK' }; }
+  rows.push(['driver', seat('left', 'next to the driver', 1), 'gap', seat('right', 'window', 1)]); // UV Express: front row, then 2 + aisle + 1
+  for (let r = 2; k < n; r++) rows.push([seat('left', 'window', r), seat('left', 'aisle', r), 'gap', seat('right', 'window', r)]);
+  return { rows, back: 'BACK' };
+}
+function seatInfo(type, cap, n) { // plain words for "where is my seat?"
+  for (const row of buildRows(type, cap).rows) for (const c of row) if (c && c !== 'gap' && c !== 'driver' && c.n === n) return type === 'Jeepney' ? `${nth(c.row)} from the front, ${c.side} bench` : `${nth(c.row)} row from the front, ${c.side} side${c.pos === 'next to the driver' ? ', next to the driver' : ', ' + c.pos}`;
+  return '';
+}
+function SeatMap({ type, capacity, look, onTap }) { // look(n) returns [seatStyle, textColor]
+  const { rows, back } = buildRows(type, capacity);
+  return (<View style={s.bus}><Text style={s.busTag}>FRONT</Text>
+    {rows.map((row, i) => <View key={i} style={s.busRow}>{row.map((c, j) => c === 'gap' ? <View key={j} style={s.aisle} /> : c === 'driver' ? <View key={j} style={[s.seat, s.driver]}><Text style={s.mut}>Driver</Text></View>
+      : c ? (() => { const [st, col] = look(c.n); return <TouchableOpacity key={j} onPress={() => onTap(c.n)} style={[s.seat, st]}><Text style={{ color: col, fontWeight: '700' }}>{c.n}</Text></TouchableOpacity>; })() : <View key={j} style={s.seat0} />)}</View>)}
+    <Text style={s.busTag}>{back}</Text></View>);
+}
+const Who = ({ r }) => r.plate ? <Text style={s.mut}>Vehicle {r.plate} · Driver {r.driver_name || 'not assigned yet'}</Text> : null;
+
 export default function App() {
   const [auth, setAuth] = useState(null), [cfg, setCfg] = useState(DEFAULT_CFG), call = useApi(auth && auth.token);
   tokenNow = auth ? auth.token : null;
@@ -172,12 +201,11 @@ function Seats({ call, route, trip, done }) { // seat vacancy updates live when 
   if (!d) return <Text style={s.mut}>Loading…</Text>;
   const reserve = () => call('/api/reservations', 'POST', { tripId: trip.id, seat }).then(() => call('/api/reservations').then(list => done(list.find(x => x.trip_id === trip.id && x.seat_no === seat && x.status === 'Reserved')))).catch(e => { setMsg(e.message); setSeat(null); load(); });
   return (<><Text style={s.h}>Pick a seat · {hm(trip.depart_time)}</Text>
-    <Text style={s.mut}>Fare {peso(route.my_fare)}. We picked the first free seat; tap another to change it. Pay within 10 minutes or the seat is released.</Text>
+    <Text style={s.mut}>Fare {peso(route.my_fare)} · {d.type}. We picked the first free seat; tap another to change it. Pay within 10 minutes or the seat is released.</Text>
     {!!msg && <Text style={s.err}>{msg}</Text>}
-    <View style={s.grid}><View style={[s.seat, s.driver]}><Text style={s.mut}>Driver</Text></View>
-      {Array.from({ length: d.capacity }, (_, i) => i + 1).map(n => { const taken = d.taken.includes(n); return (
-        <TouchableOpacity key={n} disabled={taken} onPress={() => setSeat(n)} style={[s.seat, taken && s.taken, seat === n && s.pick]}>
-          <Text style={{ color: taken ? C.mute : seat === n ? '#fff' : C.ink }}>{n}</Text></TouchableOpacity>); })}</View>
+    <SeatMap type={d.type} capacity={d.capacity} onTap={n => { if (!d.taken.includes(n)) setSeat(n); }} look={n => d.taken.includes(n) ? [s.taken, C.mute] : seat === n ? [s.pick, '#fff'] : [null, C.ink]} />
+    <View style={s.row}><Text style={s.mut}>□ free</Text><Text style={s.mut}>▩ taken</Text><Text style={s.b}>■ your seat</Text></View>
+    {seat && <Text style={[s.b, { marginTop: 8 }]}>Seat {seat}: {seatInfo(d.type, d.capacity, seat)}</Text>}
     <Btn off={!seat} t={seat ? `Reserve seat ${seat} · ${peso(route.my_fare)}` : 'Select a seat'} onPress={reserve} /></>);
 }
 
@@ -186,7 +214,7 @@ function Confirm({ rsv, open, go }) { // shown right after reserving: reference 
   return (<><Text style={s.ok}>Seat reserved ✔</Text>
     <View style={s.card}><Text style={s.fare}>RSV{1000 + rsv.id}</Text><Text style={s.b}>{rsv.origin} → {rsv.destination}</Text>
       <Text style={s.mut}>{rsv.trip_day} {hm(rsv.depart_time)} · Seat {rsv.seat_no} · {peso(rsv.fare)}</Text>
-      {rsv.seconds_left != null && <Countdown secs={rsv.seconds_left} />}</View>
+      <Who r={rsv} />{rsv.seconds_left != null && <Countdown secs={rsv.seconds_left} />}</View>
     <Btn t={`Pay ${peso(rsv.fare)} now`} onPress={() => open('pay', rsv)} /><Btn ghost t="Pay later (My trips)" onPress={() => go('history')} /></>);
 }
 
@@ -223,7 +251,7 @@ function Ticket({ call, rsv }) {
   const [t, , err] = useLoad(call, `/api/reservations/${rsv.id}/ticket`);
   return (<><Text style={s.h}>E-ticket</Text>{!!err && <Text style={s.err}>{err}</Text>}
     {t && <View style={{ alignItems: 'center' }}><Image source={{ uri: t.qr }} style={{ width: 220, height: 220 }} /><Text style={s.b}>{t.code}</Text>
-      <Text style={s.mut}>{rsv.origin} → {rsv.destination} · {hm(rsv.depart_time)} · Seat {rsv.seat_no}</Text><Text style={s.mut}>Show this QR to the driver when boarding. It works once.</Text></View>}</>);
+      <Text style={s.mut}>{rsv.origin} → {rsv.destination} · {hm(rsv.depart_time)} · Seat {rsv.seat_no}</Text><Who r={rsv} /><Text style={s.mut}>Show this QR to the driver when boarding. It works once.</Text></View>}</>);
 }
 
 function Track({ rsv }) { // the driver's GPS position and the server-computed ETA arrive over Socket.IO
@@ -236,7 +264,7 @@ function Track({ rsv }) { // the driver's GPS position and the server-computed E
   }, [rsv.trip_id]);
   const mins = Math.round((new Date(`${String(rsv.trip_day).slice(0, 10)}T${hm(rsv.depart_time)}:00`) - now) / 60000); // NaN (no banner) if the date cannot be read
   const note = status === 'Scheduled' && mins > 0 && mins <= 15 ? `Reminder: your trip leaves in ${mins} min. Head to ${rsv.origin} now.` : status === 'Ongoing' && p && p.etaMin > 0 && p.etaMin <= 5 ? `Almost there: arriving at ${rsv.destination} in about ${p.etaMin} min.` : null;
-  return (<><Text style={s.h}>Live tracking · {hm(rsv.depart_time)} trip</Text>{!!note && <View style={s.alert}><Text style={s.alertTxt}>{note}</Text></View>}
+  return (<><Text style={s.h}>Live tracking · {hm(rsv.depart_time)} trip</Text>{!!note && <View style={s.alert}><Text style={s.alertTxt}>{note}</Text></View>}<Who r={rsv} />
     {status === 'Scheduled' && <Text style={s.mut}>The driver has not started this trip yet.</Text>}
     {status === 'Ended' && <Text style={s.b}>This trip has ended.</Text>}
     {status === 'Ongoing' && !p && <Text style={s.mut}>Waiting for the first GPS signal…</Text>}
@@ -287,12 +315,11 @@ function SeatManager({ call, trip }) { // tap free seats = walk-in passengers (c
   const mine = picked.filter(n => !by[n]), p = occ && by[occ], per = fareCalc(km, PX[type][1], cfg);
   const done = pr => pr.then(() => { setPicked([]); setOcc(null); setMsg(''); reload(); }).catch(e => { setPicked([]); setMsg(e.message); reload(); });
   const tap = n => { setMsg(''); if (by[n]) { setPicked([]); setOcc(n); } else { setOcc(null); setPicked(cur => cur.includes(n) ? cur.filter(x => x !== n) : [...cur, n].sort((x, y) => x - y)); } };
-  const look = n => !by[n] ? null : by[n].status === 'Boarded' ? s.pick : by[n].status === 'Paid' ? s.paidSeat : s.held;
+  const look = n => { const st = by[n] && by[n].status; return [[st === 'Boarded' ? s.pick : st === 'Paid' ? s.paidSeat : st ? s.held : null, mine.includes(n) || occ === n ? s.sel : null], st === 'Boarded' ? '#fff' : C.ink]; };
   return (<><Text style={s.h}>{pax.length} occupied · {seats.capacity - pax.length} free</Text>
     <Text style={s.mut}>Tap free seats for walk-ins. White = free, dark = on board, yellow = paid online, dashed = reserved and unpaid.</Text>
     {!!msg && <Text style={s.err}>{msg}</Text>}
-    <View style={s.grid}>{Array.from({ length: seats.capacity }, (_, i) => i + 1).map(n => <TouchableOpacity key={n} onPress={() => tap(n)} style={[s.seat, look(n), mine.includes(n) && s.sel, occ === n && s.sel]}>
-      <Text style={{ fontWeight: '700', color: by[n] && by[n].status === 'Boarded' ? '#fff' : C.ink }}>{n}</Text></TouchableOpacity>)}</View>
+    <SeatMap type={seats.type} capacity={seats.capacity} onTap={tap} look={look} />
     {mine.length > 0 && <View style={s.card}><Text style={s.b}>Walk-in · seat{mine.length > 1 ? 's' : ''} {mine.join(', ')}</Text>
       <Pills items={PX.map(([l], i) => [i, l])} value={type} onPick={setType} />
       <View style={s.row}><Text style={s.mut}>Distance: <Text style={s.b}>{km} km</Text> of {+total.toFixed(1)} km</Text><Link t="−" onPress={() => setKm(Math.max(1, Math.floor(km) - 1))} /><Link t="+" onPress={() => setKm(Math.min(total, Math.floor(km) + 1))} /><Link t="Full route" onPress={() => setKm(total)} /></View>
@@ -358,7 +385,26 @@ function Fares({ call }) { // fare rules (Settings) + routes with daily departur
     <Text style={s.lbl}>Rounding</Text><Pills items={[['ceil', 'Round up'], ['nearest', 'Nearest peso'], ['none', 'Centavos']]} value={f.rounding} onPick={k => setF({ ...f, rounding: k })} />
     <Text style={[s.b, { marginTop: 10 }]}>Regular fare: 4 km {ex(4)} · 5 km {ex(5)} · 10 km {ex(10)} · 20 km {ex(20)}</Text>
     {!!msg && <Text style={s.mut}>{msg}</Text>}<Btn t="Save fare rules" onPress={save} /></View>
-    <Text style={s.h}>Routes</Text>{(routes || []).map(r => <RouteRow key={r.id + '-' + r.fare} call={call} r={r} reload={loadR} />)}</>);
+    <Text style={s.h}>Routes</Text><AddRoute call={call} reload={loadR} />{(routes || []).map(r => <RouteRow key={r.id + '-' + r.fare} call={call} r={r} reload={loadR} />)}</>);
+}
+function AddRoute({ call, reload }) { // a route = two terminals + a vehicle type; the fare is computed from the distance
+  const [terms, loadT] = useLoad(call, '/api/admin/terminals'), [o, setO] = useState(null), [d, setD] = useState(null), [type, setType] = useState('Jeepney'), [msg, setMsg] = useState(''), [open, setOpen] = useState(false);
+  const add = () => call('/api/admin/routes', 'POST', { originId: o, destinationId: d, vehicle_type: type }).then(() => { setMsg('Route added.'); setO(null); setD(null); reload(); }).catch(e => setMsg(e.message));
+  const items = (terms || []).map(x => [x.id, x.name]);
+  return (<View style={s.card}><Text style={s.b}>Add a route</Text>
+    <Text style={s.lbl}>From</Text><Pills items={items} value={o} onPick={setO} /><Text style={s.lbl}>To</Text><Pills items={items} value={d} onPick={setD} />
+    <Text style={s.lbl}>Vehicle type</Text><Pills items={VT.map(x => [x, x])} value={type} onPick={setType} />
+    {!!msg && <Text style={s.mut}>{msg}</Text>}<Btn t="Add route" off={!o || !d} onPress={add} />
+    <View style={s.row}><Link t={open ? 'Close' : 'Terminal not in the list? Add one'} onPress={() => setOpen(!open)} /></View>
+    {open && <NewTerminal call={call} done={() => { setOpen(false); loadT(); }} />}</View>);
+}
+function NewTerminal({ call, done }) { // search a place by name, pick the result, name the terminal
+  const [text, setText] = useState(''), [res, setRes] = useState([]), [pt, setPt] = useState(null), [name, setName] = useState(''), [msg, setMsg] = useState('');
+  const search = () => call('/api/admin/geocode?q=' + encodeURIComponent(text)).then(r => { setRes(r); setMsg(r.length ? '' : 'No place found. Try a more specific name.'); }).catch(e => setMsg(e.message));
+  const save = () => call('/api/admin/terminals', 'POST', { name, lat: pt.lat, lng: pt.lng }).then(done).catch(e => setMsg(e.message));
+  return (<View style={{ marginTop: 8 }}><Field placeholder="Search a place, e.g. Bacong town proper" value={text} onChangeText={setText} /><Btn ghost t="Search" onPress={search} />
+    {res.map((x, i) => <TouchableOpacity key={i} onPress={() => { setPt(x); setName(x.name.split(',')[0]); }}><Text style={[s.mut, pt === x && { color: C.accent, fontWeight: '700' }]}>• {x.name}</Text></TouchableOpacity>)}
+    {pt && <><Field placeholder="Terminal name" value={name} onChangeText={setName} /><Btn t="Save terminal" off={!name.trim()} onPress={save} /></>}{!!msg && <Text style={s.err}>{msg}</Text>}</View>);
 }
 function RouteRow({ call, r, reload }) {
   const [time, setTime] = useState('07:00'), [msg, setMsg] = useState('');
@@ -372,51 +418,74 @@ function RouteRow({ call, r, reload }) {
 
 function Vehicles({ call }) {
   const [vs, load] = useLoad(call, '/api/admin/vehicles'), [crew] = useLoad(call, '/api/admin/crew'), [routes] = useLoad(call, '/api/routes');
-  const [plate, setPlate] = useState(''), [cap, setCap] = useState('14'), [msg, setMsg] = useState('');
-  const add = () => call('/api/admin/vehicles', 'POST', { plate, capacity: cap }).then(() => { setMsg('Vehicle added.'); setPlate(''); load(); }).catch(e => setMsg(e.message));
+  const [plate, setPlate] = useState(''), [type, setType] = useState('Jeepney'), [cap, setCap] = useState(String(PRESETS.Jeepney[1])), [msg, setMsg] = useState('');
+  const pickType = x => { setType(x); setCap(String(PRESETS[x][1])); };
+  const add = () => call('/api/admin/vehicles', 'POST', { plate, capacity: cap, vehicle_type: type }).then(() => { setMsg('Vehicle added.'); setPlate(''); load(); }).catch(e => setMsg(e.message));
   return (<><Text style={s.h}>Add a vehicle</Text><View style={s.card}><Field autoCapitalize="characters" placeholder="Plate number, e.g. NAB 1234" value={plate} onChangeText={setPlate} />
-    <Field keyboardType="numeric" placeholder="Passenger seats (not counting the driver)" value={cap} onChangeText={setCap} />{!!msg && <Text style={s.mut}>{msg}</Text>}<Btn t="Add vehicle" onPress={add} /></View>
+    <Text style={s.lbl}>Vehicle type</Text><Pills items={VT.map(x => [x, x])} value={type} onPick={pickType} />
+    <Text style={s.lbl}>Passenger seats (not counting the driver): pick one or type your own</Text>
+    <Pills items={PRESETS[type].map(x => [x, String(x)])} value={+cap} onPick={x => setCap(String(x))} /><Field keyboardType="numeric" placeholder="Seats (1-60)" value={cap} onChangeText={setCap} />
+    <Text style={s.lbl}>Seat map students will see</Text><SeatMap type={type} capacity={Math.max(0, Math.min(60, +cap || 0))} look={() => [null, C.ink]} onTap={() => {}} />
+    {!!msg && <Text style={s.mut}>{msg}</Text>}<Btn t="Add vehicle" onPress={add} /></View>
     <Text style={s.h}>Vehicles</Text>{(vs || []).map(v => <VehicleCard key={v.id} call={call} v={v} crew={crew || []} routes={routes || []} reload={load} />)}</>);
 }
 function VehicleCard({ call, v, crew, routes, reload }) {
-  const [msg, setMsg] = useState('');
-  const run = (path, method, body) => call(path, method, body).then(() => { setMsg(''); reload(); }).catch(e => setMsg(e.message));
+  const [msg, setMsg] = useState(''), [edit, setEdit] = useState(false), [type, setType] = useState(v.vehicle_type), [cap, setCap] = useState(String(v.capacity)), [plate, setPlate] = useState(v.plate);
+  const run = (path, method, body) => call(path, method, body).then(() => { setMsg(''); reload(); return true; }).catch(e => { setMsg(e.message); return false; });
   const pick = (role, k) => <Pills value={v[k]} onPick={id => run('/api/admin/vehicles/' + v.id, 'PUT', { driver_id: v.driver_id, conductor_id: v.conductor_id, [k]: id })}
-    items={[[null, 'None'], ...crew.filter(c => c.role === role).map(c => [c.id, c.name])]} />;
-  return (<View style={s.card}><Text style={s.b}>{v.plate} · {v.capacity} seats</Text>
+    items={[[null, 'None'], ...crew.filter(c => c.role === role && c.active).map(c => [c.id, c.name])]} />;
+  return (<View style={s.card}><View style={s.rowBetween}><Text style={s.b}>{v.plate} · {v.vehicle_type} · {v.capacity} seats</Text><Link t={edit ? 'Close' : 'Edit'} onPress={() => setEdit(!edit)} /></View>
+    {edit && <View style={{ marginTop: 6 }}><Field autoCapitalize="characters" value={plate} onChangeText={setPlate} /><Pills items={VT.map(x => [x, x])} value={type} onPick={setType} />
+      <Pills items={PRESETS[type].map(x => [x, String(x)])} value={+cap} onPick={x => setCap(String(x))} /><Field keyboardType="numeric" value={cap} onChangeText={setCap} />
+      <SeatMap type={type} capacity={Math.max(0, Math.min(60, +cap || 0))} look={() => [null, C.ink]} onTap={() => {}} />
+      <Btn t="Save changes" onPress={() => run(`/api/admin/vehicles/${v.id}/details`, 'PUT', { plate, capacity: cap, vehicle_type: type }).then(ok => ok && setEdit(false))} /></View>}
     <Text style={[s.lbl, { marginTop: 10 }]}>Driver</Text>{pick('driver', 'driver_id')}<Text style={s.lbl}>Conductor</Text>{pick('conductor', 'conductor_id')}
     <Text style={s.lbl}>Approved routes (tap to add or remove)</Text>
     <View style={s.pills}>{routes.map(r => { const on = v.routes.includes(r.id); return <TouchableOpacity key={r.id} style={[s.pill, on && s.pillOn]} onPress={() => run(`/api/admin/vehicles/${v.id}/routes/${r.id}`, 'PUT', { approved: !on })}><Text style={on ? s.pillTxtOn : s.pillTxt}>{r.origin} → {r.destination}</Text></TouchableOpacity>; })}</View>
     <View style={s.row}><ConfirmLink label="Remove vehicle" onConfirm={() => run('/api/admin/vehicles/' + v.id, 'DELETE')} /></View>{!!msg && <Text style={s.err}>{msg}</Text>}</View>);
 }
 
-function Accounts({ call }) { // discount applications first, then every account (reset password / delete)
-  const cfg = useContext(Cfg), [apps, loadApps] = useLoad(call, '/api/admin/discounts'), [users, load] = useLoad(call, '/api/admin/users'), [msg, setMsg] = useState(''), [tmp, setTmp] = useState({});
+function Accounts({ call }) { // discount applications, new crew (invitation), and deactivation. The admin never sees, sets or resets a password.
+  const cfg = useContext(Cfg), [apps, loadApps] = useLoad(call, '/api/admin/discounts'), [users, load] = useLoad(call, '/api/admin/users'), [msg, setMsg] = useState('');
+  const [nc, setNc] = useState({ name: '', email: '', role: 'driver' }), [cm, setCm] = useState('');
   const decide = (id, approved) => call('/api/admin/discounts/' + id, 'PUT', { approved }).then(() => { setMsg(''); loadApps(); load(); }).catch(e => setMsg(e.message));
-  const reset = u => call(`/api/admin/users/${u.id}/password`, 'PUT', {}).then(r => setTmp({ ...tmp, [u.id]: r.pass })).catch(e => setMsg(e.message));
-  const del = u => call('/api/admin/users/' + u.id, 'DELETE').then(load).catch(e => setMsg(e.message));
+  const addCrew = () => call('/api/admin/crew', 'POST', nc).then(() => { setCm('Invitation sent. The person receives a one-time code by email and sets their own password. (Demo: the email is printed in the server console.)'); setNc({ name: '', email: '', role: nc.role }); load(); }).catch(e => setCm(e.message));
+  const setActive = (u, active) => call(`/api/admin/users/${u.id}/active`, 'PUT', { active }).then(load).catch(e => setMsg(e.message));
   return (<><Text style={s.h}>Student discount applications</Text>{!!msg && <Text style={s.err}>{msg}</Text>}{apps && !apps.length && <Text style={s.mut}>No applications yet.</Text>}
     {(apps || []).map(u => <View key={u.id} style={s.card}><Text style={s.b}>{u.name} · {u.email}</Text><Text style={s.mut}>{u.school} · ID {u.student_id_no} · {u.discount_status === 'approved' ? `Approved (${cfg.student_discount}% off)` : u.discount_status}</Text>
       <View style={s.row}>{u.discount_status !== 'approved' && <Link t="Approve" onPress={() => decide(u.id, true)} />}{u.discount_status !== 'rejected' && <Link danger t={u.discount_status === 'approved' ? 'Revoke' : 'Reject'} onPress={() => decide(u.id, false)} />}</View></View>)}
+    <Text style={[s.h, { marginTop: 16 }]}>Add a driver or conductor</Text><View style={s.card}>
+      <Field autoCapitalize="words" placeholder="Full name" value={nc.name} onChangeText={v => setNc({ ...nc, name: v })} /><Field placeholder="Email" value={nc.email} onChangeText={v => setNc({ ...nc, email: v })} />
+      <Pills items={[['driver', 'Driver'], ['conductor', 'Conductor']]} value={nc.role} onPick={r => setNc({ ...nc, role: r })} />
+      <Text style={s.mut}>No password is entered here. Only accounts created by the admin can be drivers or conductors.</Text>{!!cm && <Text style={s.mut}>{cm}</Text>}<Btn t="Send invitation" off={!nc.name || !nc.email} onPress={addCrew} /></View>
     <Text style={[s.h, { marginTop: 16 }]}>All accounts</Text>
-    {(users || []).map(u => <View key={u.id} style={s.card}><Text style={s.b}>{u.name} · {u.role}</Text><Text style={s.mut}>{u.email}</Text>
-      {!!tmp[u.id] && <Text style={s.b}>New password: {tmp[u.id]} (shown once)</Text>}
-      <View style={s.row}><ConfirmLink label="Reset password" onConfirm={() => reset(u)} /><ConfirmLink label="Delete" onConfirm={() => del(u)} /></View></View>)}</>);
+    {(users || []).map(u => <View key={u.id} style={s.card}><Text style={s.b}>{u.name} · {u.role}{u.active ? '' : ' · deactivated'}</Text><Text style={s.mut}>{u.email}</Text>
+      {['driver', 'conductor'].includes(u.role) && <View style={s.row}>{u.active ? <ConfirmLink label="Deactivate" onConfirm={() => setActive(u, false)} /> : <Link t="Reactivate" onPress={() => setActive(u, true)} />}</View>}</View>)}
+    <Text style={s.mut}>Passwords: people reset their own from the login screen ("Forgot password?"). Deactivated crew cannot log in, but their trip history is kept.</Text></>);
 }
 
 // ================= LOGIN =================
-function Auth({ onLogin }) {
-  const [reg, setReg] = useState(false), [f, setF] = useState({ name: '', email: '', pass: '' }), [err, setErr] = useState(''), [server, setServer] = useState(API), [showConn, setShowConn] = useState(false);
-  const submit = () => fetch(API + (reg ? '/api/register' : '/api/login'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(f) })
-    .then(async r => { const d = await r.json(); if (!r.ok) throw new Error(d.error); onLogin(d); })
-    .catch(e => setErr(/fetch|Network request|Connect/i.test(e.message) ? 'Cannot reach the server at ' + API + '. Check the server address below.' : e.message));
+function Auth({ onLogin }) { // login, register, forgot password (code by email) and "I have a code" (new drivers/conductors)
+  const [mode, setMode] = useState('login'), [f, setF] = useState({ name: '', email: '', pass: '', code: '' }), [err, setErr] = useState(''), [info, setInfo] = useState(''), [server, setServer] = useState(API), [showConn, setShowConn] = useState(false);
+  const post = (path, body) => fetch(API + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(async r => { const d = await r.json(); if (!r.ok) throw new Error(d.error); return d; });
+  const go = m => { setMode(m); setErr(''); setInfo(''); };
+  const submit = () => {
+    const done = p => p.catch(e => setErr(/fetch|Network request|Connect/i.test(e.message) ? 'Cannot reach the server at ' + API + '. Check the server address below.' : e.message));
+    if (mode === 'forgot') return done(post('/api/forgot', { email: f.email }).then(() => { setMode('reset'); setErr(''); setInfo('If that email is registered, a code was sent. (Demo: the email is printed in the server console.)'); }));
+    if (mode === 'reset') return done(post('/api/reset', { email: f.email, code: f.code, pass: f.pass }).then(() => { setMode('login'); setErr(''); setInfo('Password saved. You can log in now.'); setF({ ...f, pass: '', code: '' }); }));
+    return done(post(mode === 'register' ? '/api/register' : '/api/login', f).then(onLogin));
+  };
+  const label = { login: 'Log in', register: 'Register', forgot: 'Send me a code', reset: 'Save new password' }[mode];
   return (<SafeAreaView style={s.page}><View style={[s.frame, { padding: 24, justifyContent: 'center' }]}>
     <Text style={s.title}>Student PUV Reservation</Text>
-    <Text style={s.mut}>{reg ? 'Create your student account' : 'Demo accounts (password 1234): student@, newstudent@, driver@, conductor@, admin@mdc.edu.ph'}</Text>
-    {reg && <Field autoCapitalize="words" placeholder="Full name" value={f.name} onChangeText={v => setF({ ...f, name: v })} />}
-    <Field placeholder="Email" value={f.email} onChangeText={v => setF({ ...f, email: v })} /><Field placeholder="Password" secureTextEntry value={f.pass} onChangeText={v => setF({ ...f, pass: v })} />
-    {!!err && <Text style={s.err}>{err}</Text>}<Btn t={reg ? 'Register' : 'Log in'} onPress={submit} />
-    <View style={[s.row, { marginTop: 14 }]}><Link t={reg ? 'Have an account? Log in' : 'New student? Register'} onPress={() => { setReg(!reg); setErr(''); }} /><Link t="Server address" onPress={() => setShowConn(!showConn)} /></View>
+    <Text style={s.mut}>{mode === 'register' ? 'Create your student account' : mode === 'forgot' ? 'Enter your email and we will send a one-time code.' : mode === 'reset' ? 'Enter the code from your email and choose a new password. New drivers and conductors use this to set their first password.' : 'Demo accounts (password 1234): student@, newstudent@, driver@, conductor@, admin@mdc.edu.ph'}</Text>
+    {mode === 'register' && <Field autoCapitalize="words" placeholder="Full name" value={f.name} onChangeText={v => setF({ ...f, name: v })} />}
+    <Field placeholder="Email" value={f.email} onChangeText={v => setF({ ...f, email: v })} />
+    {mode === 'reset' && <Field autoCapitalize="characters" placeholder="Code (XXXX-XXXX-XXXX)" value={f.code} onChangeText={v => setF({ ...f, code: v })} />}
+    {mode !== 'forgot' && <Field placeholder={mode === 'reset' ? 'New password' : 'Password'} secureTextEntry value={f.pass} onChangeText={v => setF({ ...f, pass: v })} />}
+    {!!info && <Text style={s.ok}>{info}</Text>}{!!err && <Text style={s.err}>{err}</Text>}<Btn t={label} onPress={submit} />
+    <View style={[s.row, { marginTop: 14 }]}>{mode === 'login' ? <><Link t="New student? Register" onPress={() => go('register')} /><Link t="Forgot password?" onPress={() => go('forgot')} /><Link t="I have a code" onPress={() => go('reset')} /></> : <Link t="Back to log in" onPress={() => go('login')} />}
+      <Link t="Server address" onPress={() => setShowConn(!showConn)} /></View>
     {showConn && <Field value={server} onChangeText={v => { setServer(v); API = v.trim().replace(/\/+$/, '') || API; }} />}
   </View></SafeAreaView>);
 }
@@ -443,5 +512,8 @@ const s = StyleSheet.create({
   held: { backgroundColor: C.bg, borderStyle: 'dashed' }, paidSeat: { backgroundColor: '#FDE68A', borderColor: '#D97706' }, sel: { borderColor: C.bad, borderWidth: 3 },
   line: { height: 8, backgroundColor: C.line, borderRadius: 4, marginVertical: 22 }, dot: { position: 'absolute', top: -6, width: 20, height: 20, borderRadius: 10, backgroundColor: '#F59E0B', borderWidth: 2, borderColor: C.ink },
   alert: { backgroundColor: C.ink, borderRadius: 10, padding: 12, marginBottom: 12 }, alertTxt: { color: '#fff', fontWeight: '700' },
+  bus: { alignSelf: 'center', alignItems: 'center', backgroundColor: '#fff', borderWidth: 2, borderColor: C.ink, borderRadius: 22, paddingVertical: 12, paddingHorizontal: 14, marginVertical: 10 },
+  busRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 8 }, busTag: { color: C.mute, fontWeight: '800', fontSize: 11, letterSpacing: 1, marginBottom: 8 },
+  aisle: { width: 22 }, seat0: { width: 56, height: 48 },
   overlay: { flex: 1, backgroundColor: 'rgba(15,23,42,0.45)', alignItems: 'center', justifyContent: 'center', padding: 24 }, dialog: { backgroundColor: '#fff', borderRadius: 14, padding: 20, width: '100%', maxWidth: 340 },
 });

@@ -1,4 +1,4 @@
--- Seven entities from Chapter 2, Figure 7 (ERD), plus the Sprint 4 'schedules' and Sprint 5 'settings' tables (add them to the ERD). Import with phpMyAdmin (XAMPP) or: mysql -u root < schema.sql
+-- Seven entities from Chapter 2, Figure 7 (ERD), plus the Sprint 4 'schedules', Sprint 5 'settings' and 'password_resets' tables (add them to the ERD). Import with phpMyAdmin (XAMPP) or: mysql -u root < schema.sql
 -- WARNING: this script recreates the demo database (old demo data is erased). Sprint 4 adds: discount verification (users),
 -- 10-minute expiry of unpaid seats (reservations.cancel_reason) and daily trips (schedules + trips.trip_date).
 DROP DATABASE IF EXISTS puv_reservation;
@@ -7,14 +7,19 @@ USE puv_reservation;
 CREATE TABLE users (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(100) NOT NULL, email VARCHAR(120) NOT NULL UNIQUE,
   password_hash VARCHAR(100) NOT NULL, role ENUM('student','driver','conductor','admin') NOT NULL DEFAULT 'student', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   -- Student discount is NOT automatic: the student applies (school + student ID number) and the admin approves. Only 'approved' gets the discount.
-  discount_status ENUM('none','pending','approved','rejected') NOT NULL DEFAULT 'none', school VARCHAR(100) NULL, student_id_no VARCHAR(40) NULL);
+  discount_status ENUM('none','pending','approved','rejected') NOT NULL DEFAULT 'none', school VARCHAR(100) NULL, student_id_no VARCHAR(40) NULL,
+  active TINYINT NOT NULL DEFAULT 1); -- active=0: deactivated driver/conductor (cannot log in; history is kept). Admins never delete accounts or see passwords.
+-- Single-use password reset / invitation codes. Only a SHA-256 hash is stored; a code expires after 30 minutes.
+CREATE TABLE password_resets (id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL, token_hash CHAR(64) NOT NULL, expires_at DATETIME NOT NULL, used TINYINT NOT NULL DEFAULT 0,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE);
 CREATE TABLE routes (id INT AUTO_INCREMENT PRIMARY KEY, origin VARCHAR(60) NOT NULL, destination VARCHAR(60) NOT NULL, vehicle_type VARCHAR(30),
   fare DECIMAL(6,2) NOT NULL DEFAULT 0, origin_lat DOUBLE, -- fare is legacy and unused: fares are computed from the distance (see settings)
   origin_lng DOUBLE, dest_lat DOUBLE, dest_lng DOUBLE,
   active TINYINT NOT NULL DEFAULT 1); -- active=0: removed by the admin but kept because it has booking history
 -- Terminals the admin picks from when creating a route (the server also creates this table automatically).
 CREATE TABLE terminals (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(80) NOT NULL UNIQUE, lat DOUBLE NOT NULL, lng DOUBLE NOT NULL);
-CREATE TABLE vehicles (id INT AUTO_INCREMENT PRIMARY KEY, plate VARCHAR(20) UNIQUE, capacity INT NOT NULL DEFAULT 14, driver_id INT, conductor_id INT NULL, active TINYINT NOT NULL DEFAULT 1, -- active=0: removed but kept for history
+CREATE TABLE vehicles (id INT AUTO_INCREMENT PRIMARY KEY, plate VARCHAR(20) UNIQUE, capacity INT NOT NULL DEFAULT 14, vehicle_type VARCHAR(30) NOT NULL DEFAULT 'Jeepney', -- Jeepney | UV Express | Bus: decides how the seat map is drawn
+  driver_id INT, conductor_id INT NULL, active TINYINT NOT NULL DEFAULT 1, -- active=0: removed but kept for history
   FOREIGN KEY (driver_id) REFERENCES users(id), FOREIGN KEY (conductor_id) REFERENCES users(id));
 -- A schedule is the repeating timetable entry ("Route A leaves at 7:30"). The server creates one fresh trip from it for every day.
 CREATE TABLE schedules (id INT AUTO_INCREMENT PRIMARY KEY, route_id INT NOT NULL, vehicle_id INT NOT NULL, depart_time TIME NOT NULL, active TINYINT NOT NULL DEFAULT 1,
