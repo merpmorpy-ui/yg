@@ -2,8 +2,8 @@
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import Constants from 'expo-constants';
 import * as Location from 'expo-location';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Image, Platform, SafeAreaView, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, Vibration, View, useWindowDimensions } from 'react-native';
+import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { Image, Modal, Platform, SafeAreaView, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, Vibration, View, useWindowDimensions } from 'react-native';
 import { io } from 'socket.io-client';
 
 const host = Platform.OS === 'web' ? 'localhost' : ((Constants.expoConfig && Constants.expoConfig.hostUri) || '').split(':')[0] || '10.0.2.2';
@@ -11,6 +11,11 @@ let API = 'http://' + host + ':4000'; // port 4000 must stay here
 let socket = null, tokenNow = null; const NOOP = { on() {}, off() {}, emit() {} };
 const S = () => socket || (tokenNow ? (socket = io(API, { auth: { token: tokenNow } })) : NOOP); // module variables reset on Fast Refresh, React state does not: re-create when missing
 const peso = n => `₱${Number(n).toFixed(2)}`, hm = t => String(t).slice(0, 5);
+const DEFAULT_CFG = { student_discount: 20, senior_discount: 20, min_fare: 10, base_km: 4, per_km: 2, rounding: 'ceil' }; // placeholder until the server's Settings arrive after login
+const Cfg = React.createContext(DEFAULT_CFG); // every screen that shows or calculates a fare reads this: no discount, minimum fare or rounding rule is hard-coded anywhere else
+const roundFare = (x, mode) => { const v = +x.toFixed(6); return mode === 'none' ? Math.round(v * 100) / 100 : mode === 'nearest' ? Math.round(v) : Math.ceil(v); };
+const regularFare = (km, cfg) => cfg.min_fare + Math.max(0, Math.floor(+km.toFixed(6) - cfg.base_km)) * cfg.per_km; // the minimum fare covers the first base_km; every further FULL km passed adds per_km
+const fareCalc = (km, rate, cfg) => roundFare(regularFare(km, cfg) * (1 - rate), cfg.rounding); // same rule as fareOf in server.js; used for previews, the server re-checks every fare
 
 const useApi = token => useCallback((path, method = 'GET', body) => fetch(API + path, {
   method, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, body: body && JSON.stringify(body),
@@ -27,19 +32,22 @@ export default function App() {
   const [auth, setAuth] = useState(null);
   const call = useApi(auth && auth.token);
   tokenNow = auth ? auth.token : null;
+  const [cfg, setCfg] = useState(DEFAULT_CFG);
+  useEffect(() => { if (!auth) return; call('/api/settings').then(setCfg).catch(() => {}); S().on('settings', setCfg); return () => S().off('settings', setCfg); }, [call]); // the admin changes a rule: every open screen follows
   const login = a => { tokenNow = a.token; setAuth(a); };
   const logout = () => { if (socket) socket.disconnect(); socket = null; tokenNow = null; setAuth(null); };
   if (!auth) return <Auth onLogin={login} />;
   const p = { call, user: auth.user, onLogout: logout };
-  return ['driver', 'conductor'].includes(auth.user.role) ? <Shell user={auth.user} onLogout={logout} scroll={false}><Crew call={call} /></Shell>
-    : auth.user.role === 'admin' ? <Admin {...p} /> : <Student {...p} />;
+  return <Cfg.Provider value={cfg}>{['driver', 'conductor'].includes(auth.user.role) ? <Shell user={auth.user} onLogout={logout} scroll={false}><Crew call={call} /></Shell>
+    : auth.user.role === 'admin' ? <Admin {...p} /> : <Student {...p} />}</Cfg.Provider>;
 }
 
 // Responsive shell: sidebar on desktop (>= 900px wide), bottom navigation on phones. admin = blue dashboard theme, otherwise cream theme.
 function Shell({ user, onLogout, nav, tab, setTab, admin, scroll = true, children }) {
   const desk = useWindowDimensions().width >= 900, T = admin ? a : s, first = (user.name || 'User').split(' ')[0];
   const items = nav ? [...nav, ['out', '⎋', 'Logout']] : [];
-  const go = k => (k === 'out' ? onLogout() : setTab(k));
+  const [askOut, setAskOut] = useState(false), crewUser = ['driver', 'conductor'].includes(user.role); // logging out always asks first
+  const go = k => (k === 'out' ? setAskOut(true) : setTab(k));
   return (<SafeAreaView style={T.page}><View style={[T.frame, desk && { flexDirection: 'row' }]}>
     {nav && desk && <View style={T.side}>
       <Text style={T.logo}>{admin ? 'PUV' : 'Student PUV'}</Text>
@@ -48,14 +56,24 @@ function Shell({ user, onLogout, nav, tab, setTab, admin, scroll = true, childre
     <View style={{ flex: 1 }}>
       <View style={T.top}><View><Text style={T.hi}>{admin ? 'Admin dashboard' : `Hi ${first},`}</Text><Text style={T.hiSub}>{admin ? `Signed in as ${user.name}` : 'Welcome back'}</Text></View>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
-          {!nav && <TouchableOpacity onPress={onLogout}><Text style={T.link}>Logout</Text></TouchableOpacity>}
+          {!nav && <TouchableOpacity onPress={() => setAskOut(true)}><Text style={T.link}>Logout</Text></TouchableOpacity>}
           <View style={T.avatar}><Text style={T.avTxt}>{first[0]}</Text></View></View></View>
       {scroll ? <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: desk ? 28 : 16, paddingBottom: 24 }}>
           <View style={{ width: '100%', maxWidth: 1100, alignSelf: 'center' }}>{children}</View></ScrollView>
         : <View style={{ flex: 1 }}>{children}</View>}
       {nav && !desk && <View style={T.bottom}>{items.map(([k, ic, lb]) =>
         <TouchableOpacity key={k} style={T.bn} onPress={() => go(k)}><Text style={T.bnIc}>{ic}</Text><Text style={[T.bnTxt, tab === k && T.bnOn]}>{lb}</Text></TouchableOpacity>)}</View>}
-    </View></View></SafeAreaView>);
+    </View></View>
+    <Modal transparent animationType="fade" visible={askOut} onRequestClose={() => setAskOut(false)}>
+      <View style={{ flex: 1, backgroundColor: 'rgba(15,23,42,0.45)', alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+        <View style={{ backgroundColor: '#fff', borderRadius: 20, padding: 22, width: '100%', maxWidth: 360 }}>
+          <Text style={{ fontSize: 18, fontWeight: '800', color: '#0F172A' }}>Log out?</Text>
+          <Text style={{ color: '#64748B', marginTop: 6 }}>{crewUser ? 'If a trip is in progress, sharing the vehicle location stops when you log out. ' : ''}You will need to sign in again to use the app.</Text>
+          <View style={{ flexDirection: 'row', gap: 10, marginTop: 18 }}>
+            <TouchableOpacity style={{ flex: 1, borderWidth: 1, borderColor: '#CBD5E1', borderRadius: 14, paddingVertical: 12, alignItems: 'center' }} onPress={() => setAskOut(false)}><Text style={{ color: '#0F172A', fontWeight: '700' }}>Stay signed in</Text></TouchableOpacity>
+            <TouchableOpacity style={{ flex: 1, backgroundColor: '#DC2626', borderRadius: 14, paddingVertical: 12, alignItems: 'center' }} onPress={() => { setAskOut(false); onLogout(); }}><Text style={{ color: '#fff', fontWeight: '700' }}>Log out</Text></TouchableOpacity></View>
+        </View></View></Modal>
+  </SafeAreaView>);
 }
 
 function Student({ call, user, onLogout }) {
@@ -83,7 +101,7 @@ const along = (path, lat, lng) => { // nearest point on the road: km from the st
 };
 
 function Explore({ call, pick }) { // route map + live vehicles + departure times + seats left + MY location (private) + "bus is near" alerts
-  const [routes, , err] = useLoad(call, '/api/routes'), [selId, setSelId] = useState(null), [slotId, setSlotId] = useState(null), [buses, setBuses] = useState({});
+  const cfg = useContext(Cfg), [routes, , err] = useLoad(call, '/api/routes'), [selId, setSelId] = useState(null), [slotId, setSlotId] = useState(null), [buses, setBuses] = useState({});
   const [loc, setLoc] = useState('off'), [me, setMe] = useState(null), [alertKm, setAlertKm] = useState(2), [banner, setBanner] = useState(null), fired = useRef({});
   const desk = useWindowDimensions().width >= 900, r = routes && (routes.find(x => x.id === selId) || routes[0]);
   const [trips, loadTrips] = useLoad(call, `/api/routes/${r ? r.id : 0}/trips`);
@@ -125,7 +143,7 @@ function Explore({ call, pick }) { // route map + live vehicles + departure time
   if (!r) return <Text style={s.mut}>{err || 'Loading…'}</Text>;
   const list = trips || [], t = list.find(x => x.id === slotId) || list.find(x => x.status !== 'Ended'), left = t ? t.capacity - t.taken : 0;
   const busT = t && buses[t.id], remaining = mine ? Math.max(0, mine.total - mine.km) : 0;
-  const puFare = mine ? Math.max(MIN_FARE, Math.ceil(r.fare * (remaining / (mine.total || 1)) * (1 - (r.discount || 0)))) : 0; // same distance-based fare rule the server re-checks
+  const puFare = mine ? fareCalc(remaining, r.discount || 0, cfg) : 0; // same distance-based fare rule the server re-checks
   const puState = !onRoute || !t || !left ? null : t.status === 'Scheduled' ? 'ok' : t.status !== 'Ongoing' ? null : !busT ? 'nogps' : along(road, busT.lat, busT.lng).km <= mine.km - 0.3 ? 'ok' : 'passed';
   const status = loc === 'off' ? 'Turn on your location to get bus alerts.' : loc === 'denied' ? 'Location permission was denied. Allow it in your phone or browser settings, then try again.' : !me ? 'Finding you…'
     : !onRoute ? `You are about ${mine.off.toFixed(1)} km from this route, so alerts are paused.` : !busList.length ? 'No bus is running on this route right now.'
@@ -136,7 +154,7 @@ function Explore({ call, pick }) { // route map + live vehicles + departure time
       <View style={desk ? { flex: 1 } : { marginBottom: 14 }}><RouteMap route={r} buses={busList} me={me} height={desk ? 460 : 240} /></View>
       <View style={desk ? { width: 330 } : null}>
         <View style={s.card}><View style={s.pill}><Text style={s.pillTxt}>{r.vehicle_type}</Text></View>
-          <Text style={s.fare}>{r.origin} → {r.destination}</Text><Text style={s.mut}>{r.discount ? `Your fare ${peso(r.my_fare)} (20% student discount) · regular ${peso(r.fare)}` : `Regular fare ${peso(r.fare)} · student fare ${peso(r.student_fare)} after verification`}</Text>
+          <Text style={s.fare}>{r.origin} → {r.destination}</Text><Text style={s.mut}>{r.discount ? `${r.km} km · Your fare ${peso(r.my_fare)} (${cfg.student_discount}% student discount) · regular ${peso(r.fare)}` : `${r.km} km · Regular fare ${peso(r.fare)} · student fare ${peso(r.student_fare)} after verification`}</Text>
           <View style={s.slots}>{list.map(x => <TouchableOpacity key={x.id} disabled={x.status === 'Ended'} style={[s.slot, t && t.id === x.id && s.slotOn, x.status === 'Ended' && { opacity: 0.4 }]} onPress={() => setSlotId(x.id)}>
             <Text style={t && t.id === x.id ? s.tabTxtOn : s.tabTxt}>{hm(x.depart_time)}</Text></TouchableOpacity>)}</View>
           {t && <Text style={left ? s.ok : s.err}>{t.status === 'Ongoing' ? 'On the way · ' : ''}{left ? `${left} of ${t.capacity} seats left` : 'FULL'}</Text>}
@@ -156,11 +174,11 @@ function Explore({ call, pick }) { // route map + live vehicles + departure time
       </View></View></>);
 }
 
-function DiscountCard({ call }) { // the 20% student discount is NOT automatic: apply with school + student ID number, then the admin approves
-  const [me, load] = useLoad(call, '/api/me'), [open, setOpen] = useState(false), [f, setF] = useState({ school: '', studentId: '' }), [msg, setMsg] = useState('');
+function DiscountCard({ call }) { // the student discount is NOT automatic: apply with school + student ID number, then the admin approves
+  const cfg = useContext(Cfg), [me, load] = useLoad(call, '/api/me'), [open, setOpen] = useState(false), [f, setF] = useState({ school: '', studentId: '' }), [msg, setMsg] = useState('');
   if (!me || me.discount_status === 'approved') return null;
   const apply = () => call('/api/discount/apply', 'POST', f).then(() => { setMsg(''); setOpen(false); load(); }).catch(e => setMsg(e.message));
-  return (<View style={s.card}><Text style={s.b}>🎓 Student discount (20% off)</Text>
+  return (<View style={s.card}><Text style={s.b}>🎓 Student discount ({cfg.student_discount}% off)</Text>
     {me.discount_status === 'pending'
       ? <><Text style={s.mut}>Waiting for admin approval ({me.school}, ID {me.student_id_no}). Until then you pay the regular fare.</Text>
         <TouchableOpacity onPress={load}><Text style={s.link}>Check status</Text></TouchableOpacity></>
@@ -225,13 +243,13 @@ function RouteMap({ route, buses, me, height }) { // web: Leaflet + OpenStreetMa
 }
 
 function Seats({ call, route, trip, pickup, done }) { // seat vacancy updates live when anyone else reserves or cancels
-  const [d, load] = useLoad(call, `/api/trips/${trip.id}/seats`), [seat, setSeat] = useState(null), [msg, setMsg] = useState('');
+  const cfg = useContext(Cfg), [d, load] = useLoad(call, `/api/trips/${trip.id}/seats`), [seat, setSeat] = useState(null), [msg, setMsg] = useState('');
   useEffect(() => { S().emit('join', trip.id); S().on('seats', load); return () => S().off('seats', load); }, [trip.id, load]);
   if (!d) return <Text style={s.mut}>Loading…</Text>;
   const reserve = () => call('/api/reservations', 'POST', { tripId: trip.id, seat, pickup: pickup ? { lat: pickup.lat, lng: pickup.lng } : undefined }).then(done).catch(e => { setMsg(e.message); setSeat(null); load(); });
   return (<><Text style={s.h}>Pick a seat · {hm(trip.depart_time)}</Text>
     {pickup && <View style={s.card}><Text style={s.b}>📍 Pickup reservation</Text><Text style={s.mut}>You will board along the road, {pickup.km.toFixed(1)} km from {route.origin}. Your fare covers only the distance from there to {route.destination}. The crew is alerted when the bus is 2 km before you. If the bus passes you by 1 km and you did not board, the seat is released.</Text></View>}
-    <Text style={s.mut}>Fare shown before you reserve: <Text style={s.b}>{peso(pickup ? pickup.fare : route.my_fare)}</Text> ({route.discount ? '20% student discount applied' : 'regular fare: student discount not verified yet'}). Pay within 10 minutes or the seat is released.</Text>
+    <Text style={s.mut}>Fare shown before you reserve: <Text style={s.b}>{peso(pickup ? pickup.fare : route.my_fare)}</Text> ({route.discount ? `${cfg.student_discount}% student discount applied` : 'regular fare: student discount not verified yet'}). Pay within 10 minutes or the seat is released.</Text>
     {!!msg && <Text style={s.err}>{msg}</Text>}
     <View style={s.grid}><View style={[s.seat, s.driver]}><Text style={s.mut}>Driver</Text></View>
       {Array.from({ length: d.capacity }, (_, i) => i + 1).map(n => { const taken = d.taken.includes(n); return (
@@ -256,7 +274,7 @@ function History({ call, open }) {
         <TouchableOpacity onPress={() => open('track', r)}><Text style={s.link}>Track vehicle</Text></TouchableOpacity>
         {r.status === 'Reserved' && <TouchableOpacity onPress={() => call('/api/reservations/' + r.id, 'DELETE').then(load)}><Text style={s.err}>Cancel</Text></TouchableOpacity>}
       </View>}
-    </View>)}</>);
+    </View>)}<ChangePassword call={call} /></>);
 }
 
 function Pay({ call, rsv, done }) { // Process 4.0 against the SANDBOX gateway (simulated test mode, no real money)
@@ -302,9 +320,7 @@ function Track({ rsv }) { // receives the driver's real GPS position and the ser
     {status === 'Ongoing' && !p && <Text style={s.mut}>Waiting for the first GPS signal…</Text>}</>);
 }
 
-const MIN_FARE = 10; // sample minimum fare: replace with the operator's real minimum
-const PAX = [['Regular', 0], ['Student', 0.2], ['Senior/PWD', 0.2]]; // 20% discount for students, seniors, PWD
-const fareOf = (trip, disc, km) => Math.max(MIN_FARE, Math.ceil(trip.route_fare * Math.min(1, km / (trip.route_km || 1)) * (1 - disc))); // fare grows with distance; rounded up to the peso
+const PAX = cfg => [['Regular', 0], ['Student', cfg.student_discount / 100], ['Senior/PWD', cfg.senior_discount / 100]]; // discounts come from Admin > Settings
 
 function Crew({ call }) { // drivers AND conductors: they use the vehicles assigned to them. Trip control, seat updates, QR scan, fare calculator.
   const [trips, load] = useLoad(call, '/api/driver/trips'), [opts] = useLoad(call, '/api/crew/routes'), [activeId, setActiveId] = useState(null), [gps, setGps] = useState('sim'), [sharing, setSharing] = useState(null), [pos, setPos] = useState(null), [err, setErr] = useState(''), [tab, setTab] = useState('trip');
@@ -351,7 +367,7 @@ function Crew({ call }) { // drivers AND conductors: they use the vehicles assig
             <TouchableOpacity onPress={() => setActiveId(t.id)}><Text style={s.link}>{activeId === t.id ? '✔ Working on this trip' : 'Work on this trip'}</Text></TouchableOpacity>
             {t.status === 'Scheduled' && <TouchableOpacity onPress={() => setStatus(t, 'Ongoing')}><Text style={s.link}>Start trip</Text></TouchableOpacity>}
             {t.status === 'Ongoing' && <TouchableOpacity onPress={() => setStatus(t, 'Ended')}><Text style={s.err}>End trip</Text></TouchableOpacity>}</View>}
-        </View>)}</>
+        </View>)}<ChangePassword call={call} /></>
       : !active ? <Text style={s.mut}>Open a trip first: Trip tab, then "Work on this trip".</Text>
       : <><Text style={s.mut}>Working on: {hm(active.depart_time)} · {active.origin} → {active.destination} · {active.status}</Text>
           {tab === 'seats' && <SeatManager key={active.id} call={call} trip={active} />}
@@ -360,15 +376,16 @@ function Crew({ call }) { // drivers AND conductors: they use the vehicles assig
 }
 
 function FareCalc({ trip, single, fixed, cta, onCta }) { // fare for any passenger, with or without the app. fixed = number of passengers already chosen (seats picked)
-  const total = Math.max(1, Math.round(trip.route_km || 1)), [type, setType] = useState(0), [km, setKm] = useState(total), [n, setN] = useState(1);
-  const per = fareOf(trip, PAX[type][1], km), count = fixed || (single ? 1 : n), step = d => setKm(Math.max(1, Math.min(total, km + d)));
-  return (<><View style={[s.tabs, { paddingHorizontal: 0, flexWrap: 'wrap' }]}>{PAX.map(([l], i) => <TouchableOpacity key={l} style={[s.tab, type === i && s.tabOn]} onPress={() => setType(i)}><Text style={type === i ? s.tabTxtOn : s.tabTxt}>{l}</Text></TouchableOpacity>)}</View>
-    <Text style={s.mut}>Distance travelled: <Text style={s.b}>{km} km</Text> of {total} km</Text>
+  const cfg = useContext(Cfg), PX = PAX(cfg), total = Math.max(1, trip.route_km || 1), [type, setType] = useState(0), [km, setKm] = useState(total), [n, setN] = useState(1);
+  const per = fareCalc(km, PX[type][1], cfg), count = fixed || (single ? 1 : n), step = d => setKm(Math.max(1, Math.min(total, Math.floor(km) + d)));
+  return (<><View style={[s.tabs, { paddingHorizontal: 0, flexWrap: 'wrap' }]}>{PX.map(([l], i) => <TouchableOpacity key={l} style={[s.tab, type === i && s.tabOn]} onPress={() => setType(i)}><Text style={type === i ? s.tabTxtOn : s.tabTxt}>{l}</Text></TouchableOpacity>)}</View>
+    <Text style={s.mut}>Distance travelled: <Text style={s.b}>{+km.toFixed(1)} km</Text> of {+total.toFixed(1)} km</Text>
+    <Text style={s.mut}>{peso(cfg.min_fare)} minimum for the first {cfg.base_km} km, then +{peso(cfg.per_km)} for each additional km.</Text>
     <View style={[s.tabs, { paddingHorizontal: 0, flexWrap: 'wrap' }]}>{[-5, -1, 1, 5].map(d => <TouchableOpacity key={d} style={s.tab} onPress={() => step(d)}><Text style={s.tabTxt}>{d > 0 ? '+' : ''}{d}</Text></TouchableOpacity>)}
       <TouchableOpacity style={s.tab} onPress={() => setKm(total)}><Text style={s.tabTxt}>Full route</Text></TouchableOpacity></View>
     {!single && !fixed && <View style={[s.tabs, { paddingHorizontal: 0, alignItems: 'center' }]}><Text style={s.b}>Passengers: {n}</Text>
       <TouchableOpacity style={s.tab} onPress={() => setN(Math.max(1, n - 1))}><Text style={s.tabTxt}>−</Text></TouchableOpacity><TouchableOpacity style={s.tab} onPress={() => setN(n + 1)}><Text style={s.tabTxt}>+</Text></TouchableOpacity></View>}
-    <Text style={s.fare}>{peso(per * count)}</Text><Text style={s.mut}>{count > 1 ? `${count} × ` : ''}{peso(per)} per person · {PAX[type][0]}</Text>
+    <Text style={s.fare}>{peso(per * count)}</Text><Text style={s.mut}>{count > 1 ? `${count} × ` : ''}{peso(per)} per person · {PX[type][0]}</Text>
     {cta && <TouchableOpacity style={s.btn} onPress={() => onCta(per)}><Text style={s.btnTxt}>{cta} · {peso(per * count)}</Text></TouchableOpacity>}</>);
 }
 
@@ -432,8 +449,8 @@ function Scan({ call, live }) { // validates QR e-tickets; camera scanning works
 
 function Admin({ call, user, onLogout }) { // Process 6.0 Manage Operations and Reports
   const [tab, setTab] = useState('overview');
-  return (<Shell admin user={user} onLogout={onLogout} tab={tab} setTab={setTab} nav={[['overview', '📊', 'Overview'], ['book', '🎫', 'Bookings'], ['fares', '₱', 'Fares'], ['stud', '🎓', 'Students'], ['veh', '🚐', 'Vehicles']]}>
-    {tab === 'overview' ? <Overview call={call} /> : tab === 'book' ? <Bookings call={call} /> : tab === 'fares' ? <Fares call={call} /> : tab === 'stud' ? <Students call={call} /> : <Vehicles call={call} />}</Shell>);
+  return (<Shell admin user={user} onLogout={onLogout} tab={tab} setTab={setTab} nav={[['overview', '📊', 'Overview'], ['book', '🎫', 'Bookings'], ['fares', '₱', 'Fares'], ['veh', '🚐', 'Vehicles'], ['acct', '👤', 'Accounts'], ['set', '⚙️', 'Settings']]}>
+    {tab === 'overview' ? <Overview call={call} /> : tab === 'book' ? <Bookings call={call} /> : tab === 'fares' ? <Fares call={call} /> : tab === 'acct' ? <Accounts call={call} /> : tab === 'set' ? <SettingsPage call={call} /> : <Vehicles call={call} />}</Shell>);
 }
 function Overview({ call }) { // fits one desktop screen: stats row, revenue + upcoming departures, collected by route
   const [d] = useLoad(call, '/api/admin/overview'), desk = useWindowDimensions().width >= 900;
@@ -463,20 +480,101 @@ function Bookings({ call }) {
       <Text style={a.mut}>{r.origin} → {r.destination} · {r.trip_day} {hm(r.depart_time)} · {peso(r.fare)}</Text>
       <Text style={a.mut}>{r.status}{r.cancel_reason ? ` (${r.cancel_reason})` : ''} · Payment: {r.pay_status ? `${r.pay_status} (${r.method}, ${r.reference})` : 'none'}</Text></View>)}</>);
 }
-function Students({ call }) { // Process 6.0: the admin checks each applicant against the school's records / the ID shown, then approves or rejects. Only approved students get the 20% discount.
-  const [d, load] = useLoad(call, '/api/admin/discounts'), [msg, setMsg] = useState('');
-  const decide = (id, approved) => call('/api/admin/discounts/' + id, 'PUT', { approved }).then(() => { setMsg(''); load(); }).catch(e => setMsg(e.message));
-  const word = { pending: 'Waiting for review', approved: 'Approved (20% off)', rejected: 'Rejected' };
-  return (<><Text style={a.h}>Student discount applications</Text><TouchableOpacity onPress={load}><Text style={a.link}>Refresh</Text></TouchableOpacity>
+function ConfirmLink({ label, onConfirm, danger = true }) { // two taps: the second one confirms, so nothing is deleted or reset by accident
+  const [ask, setAsk] = useState(false);
+  useEffect(() => { if (!ask) return; const id = setTimeout(() => setAsk(false), 4000); return () => clearTimeout(id); }, [ask]);
+  return <TouchableOpacity onPress={() => { if (ask) { setAsk(false); onConfirm(); } else setAsk(true); }}><Text style={danger ? a.err : a.link}>{ask ? `Tap again to confirm: ${label}` : label}</Text></TouchableOpacity>;
+}
+function ChangePassword({ call, admin }) { // any signed-in user changes their own password
+  const T = admin ? a : s, [open, setOpen] = useState(false), [f, setF] = useState({ old: '', pass: '' }), [msg, setMsg] = useState('');
+  const save = () => call('/api/me/password', 'POST', f).then(() => { setMsg('Password changed.'); setF({ old: '', pass: '' }); setOpen(false); }).catch(e => setMsg(e.message));
+  return (<View style={T.card}><TouchableOpacity onPress={() => setOpen(!open)}><Text style={T.link}>{open ? '− Close' : 'Change my password'}</Text></TouchableOpacity>
+    {!!msg && <Text style={T.mut}>{msg}</Text>}
+    {open && <><TextInput style={T.in} placeholder="Current password" secureTextEntry value={f.old} onChangeText={v => setF({ ...f, old: v })} />
+      <TextInput style={T.in} placeholder="New password (4+ characters)" secureTextEntry value={f.pass} onChangeText={v => setF({ ...f, pass: v })} />
+      <TouchableOpacity style={T.btn} onPress={save}><Text style={T.btnTxt}>Save password</Text></TouchableOpacity></>}</View>);
+}
+function SettingsPage({ call }) { // ONE place for the fare rules. The server and every app screen read these values, so they cannot drift apart.
+  const [cur, load] = useLoad(call, '/api/settings'), [f, setF] = useState(null), [msg, setMsg] = useState('');
+  useEffect(() => { if (cur) setF({ student_discount: String(cur.student_discount), senior_discount: String(cur.senior_discount), min_fare: String(cur.min_fare), base_km: String(cur.base_km), per_km: String(cur.per_km), rounding: cur.rounding }); }, [cur]);
+  if (!f) return <Text style={a.mut}>Loading…</Text>;
+  const save = () => call('/api/admin/settings', 'PUT', f).then(() => { setMsg('Saved. New fares apply right away. Existing reservations keep the fare they were booked at.'); load(); }).catch(e => setMsg(e.message));
+  const num = (k, lbl, hint) => <><Text style={a.lbl}>{lbl}</Text><TextInput style={a.in} keyboardType="numeric" value={f[k]} onChangeText={v => setF({ ...f, [k]: v })} /><Text style={a.mut}>{hint}</Text></>;
+  const fc = { min_fare: +f.min_fare || 0, base_km: +f.base_km || 0, per_km: +f.per_km || 0, rounding: f.rounding }, ex = km => peso(fareCalc(km, 0, fc)), modes = [['ceil', 'Round up to the next peso'], ['nearest', 'Nearest peso'], ['none', 'No rounding (centavos)']];
+  return (<><Text style={a.title}>Settings</Text><View style={a.card}><Text style={a.h}>Fare rules</Text>
+    {num('student_discount', 'Student discount (%)', 'Given only to students whose application you approved (Accounts tab).')}
+    {num('senior_discount', 'Senior / PWD discount (%)', 'Used by the crew fare calculator for walk-in passengers.')}
+    {num('min_fare', 'Minimum fare (₱)', 'What a passenger pays for a short trip, up to the kilometres below.')}
+    {num('base_km', 'Kilometres covered by the minimum fare (km)', 'Example: 4 means the first 4 km cost only the minimum fare.')}
+    {num('per_km', 'Rate for each additional kilometre (₱)', 'Added for every further full kilometre passed after that.')}
+    <Text style={a.lbl}>Rounding</Text><View style={a.list}>{modes.map(([k, l]) => <TouchableOpacity key={k} style={[a.pill, f.rounding === k && a.pillOn]} onPress={() => setF({ ...f, rounding: k })}><Text style={f.rounding === k ? a.pillTxtOn : a.pillTxt}>{l}</Text></TouchableOpacity>)}</View>
+    <Text style={a.mut}>Rounding is applied after the discount.</Text>
+    <Text style={[a.b, { marginTop: 10 }]}>Regular fare preview: 4 km {ex(4)} · 5 km {ex(5)} · 10 km {ex(10)} · 20 km {ex(20)}</Text>
+    <Text style={a.mut}>Every fare is worked out from the distance the passenger travels: online reservations (full route or from a pickup point), and the crew calculator. All routes use this one rule. Discounts apply to the whole fare, minimum fare included.</Text>
+    {!!msg && <Text style={a.mut}>{msg}</Text>}<TouchableOpacity style={a.btn} onPress={save}><Text style={a.btnTxt}>Save settings</Text></TouchableOpacity></View>
+    <ChangePassword call={call} admin /></>);
+}
+function DiscountReview({ call, reload }) { // Process 6.0: the admin checks each applicant against the school's records / the ID shown, then approves or rejects. Only approved students get the discount.
+  const cfg = useContext(Cfg), [d, load] = useLoad(call, '/api/admin/discounts'), [msg, setMsg] = useState('');
+  const decide = (id, approved) => call('/api/admin/discounts/' + id, 'PUT', { approved }).then(() => { setMsg(''); load(); reload && reload(); }).catch(e => setMsg(e.message));
+  const word = { pending: 'Waiting for review', approved: `Approved (${cfg.student_discount}% off)`, rejected: 'Rejected' };
+  return (<View style={a.card}><Text style={a.h}>Student discount applications</Text><TouchableOpacity onPress={load}><Text style={a.link}>Refresh</Text></TouchableOpacity>
     {!!msg && <Text style={a.err}>{msg}</Text>}{d && !d.length && <Text style={a.mut}>No applications yet.</Text>}
-    {(d || []).map(u => <View key={u.id} style={a.card}><Text style={a.b}>{u.name} · {u.email}</Text>
-      <Text style={a.mut}>{u.school} · ID {u.student_id_no} · {word[u.discount_status]}</Text>
-      <View style={a.row}>{u.discount_status !== 'approved' && <TouchableOpacity onPress={() => decide(u.id, true)}><Text style={a.link}>Approve</Text></TouchableOpacity>}
-        {u.discount_status !== 'rejected' && <TouchableOpacity onPress={() => decide(u.id, false)}><Text style={a.err}>{u.discount_status === 'approved' ? 'Revoke' : 'Reject'}</Text></TouchableOpacity>}</View></View>)}</>);
+    {(d || []).map(u => <View key={u.id} style={a.up}><View style={{ flex: 1 }}><Text style={a.b}>{u.name} · {u.email}</Text>
+      <Text style={a.mut}>{u.school} · ID {u.student_id_no} · {word[u.discount_status]}</Text></View>
+      <View style={{ gap: 6 }}>{u.discount_status !== 'approved' && <TouchableOpacity onPress={() => decide(u.id, true)}><Text style={a.link}>Approve</Text></TouchableOpacity>}
+        {u.discount_status !== 'rejected' && <TouchableOpacity onPress={() => decide(u.id, false)}><Text style={a.err}>{u.discount_status === 'approved' ? 'Revoke' : 'Reject'}</Text></TouchableOpacity>}</View></View>)}</View>);
+}
+function Accounts({ call }) { // every account: edit, reset password, delete. Student discount applications are reviewed at the top.
+  const [d, load] = useLoad(call, '/api/admin/users'), [role, setRole] = useState('all'), [find, setFind] = useState('');
+  const list = (d || []).filter(u => (role === 'all' || u.role === role) && `${u.name} ${u.email}`.toLowerCase().includes(find.trim().toLowerCase()));
+  return (<><Text style={a.title}>Accounts</Text><DiscountReview call={call} reload={load} />
+    <Text style={[a.h, { marginTop: 16 }]}>All accounts ({list.length})</Text>
+    <TextInput style={a.in} placeholder="Search name or email" autoCapitalize="none" value={find} onChangeText={setFind} />
+    <View style={[a.list, { marginVertical: 10 }]}>{['all', 'student', 'driver', 'conductor', 'admin'].map(r => <TouchableOpacity key={r} style={[a.pill, role === r && a.pillOn]} onPress={() => setRole(r)}><Text style={role === r ? a.pillTxtOn : a.pillTxt}>{r}</Text></TouchableOpacity>)}</View>
+    <View style={a.list}>{list.map(u => <AccountRow key={u.id + u.name + u.email + u.role} call={call} u={u} reload={load} />)}</View></>);
+}
+function AccountRow({ call, u, reload }) {
+  const [edit, setEdit] = useState(false), [f, setF] = useState({ name: u.name, email: u.email, role: u.role }), [msg, setMsg] = useState(''), [tmp, setTmp] = useState(''), crewRole = ['driver', 'conductor'].includes(u.role);
+  const save = () => call('/api/admin/users/' + u.id, 'PUT', f).then(() => { setEdit(false); setMsg(''); reload(); }).catch(e => setMsg(e.message));
+  const reset = () => call(`/api/admin/users/${u.id}/password`, 'PUT', {}).then(r => { setTmp(r.pass); setMsg(''); }).catch(e => setMsg(e.message));
+  const del = () => call('/api/admin/users/' + u.id, 'DELETE').then(reload).catch(e => setMsg(e.message));
+  return (<View style={[a.card, a.tile]}><Text style={a.b}>{u.name} · {u.role}</Text>
+    <Text style={a.mut}>{u.email}{u.role === 'student' ? ` · ${u.bookings} booking${u.bookings === 1 ? '' : 's'}` : ''}</Text>
+    {!!tmp && <Text style={a.b}>New password: {tmp}  (tell the user. It is shown only once.)</Text>}
+    {!!msg && <Text style={a.err}>{msg}</Text>}
+    {edit && <><Text style={a.lbl}>Full name</Text><TextInput style={a.in} value={f.name} onChangeText={v => setF({ ...f, name: v })} />
+      <Text style={a.lbl}>Email (used to log in)</Text><TextInput style={a.in} autoCapitalize="none" value={f.email} onChangeText={v => setF({ ...f, email: v })} />
+      {crewRole && <View style={[a.list, { marginTop: 10 }]}>{['driver', 'conductor'].map(r => <TouchableOpacity key={r} style={[a.pill, f.role === r && a.pillOn]} onPress={() => setF({ ...f, role: r })}><Text style={f.role === r ? a.pillTxtOn : a.pillTxt}>{r}</Text></TouchableOpacity>)}</View>}
+      <TouchableOpacity style={a.btn} onPress={save}><Text style={a.btnTxt}>Save changes</Text></TouchableOpacity></>}
+    <View style={[a.row, { marginTop: 12 }]}><TouchableOpacity onPress={() => setEdit(!edit)}><Text style={a.link}>{edit ? 'Cancel' : 'Edit'}</Text></TouchableOpacity>
+      <ConfirmLink label="Reset password" danger={false} onConfirm={reset} /><ConfirmLink label="Delete" onConfirm={del} /></View></View>);
+}
+function EditRoute({ call, r, onDone }) { // change the vehicle type or the stops of an existing route
+  const [terms] = useLoad(call, '/api/admin/terminals'), [type, setType] = useState(r.vehicle_type), [o, setO] = useState(null), [d, setD] = useState(null), [msg, setMsg] = useState('');
+  const cur = n => ((terms || []).find(t => t.name === n) || {}).id, oid = o || cur(r.origin), did = d || cur(r.destination);
+  const pills = (val, set) => <View style={a.list}>{(terms || []).map(t => <TouchableOpacity key={t.id} style={[a.pill, val === t.id && a.pillOn]} onPress={() => set(t.id)}><Text style={val === t.id ? a.pillTxtOn : a.pillTxt}>{t.name}</Text></TouchableOpacity>)}</View>;
+  const save = () => call('/api/admin/routes/' + r.id, 'PUT', { vehicle_type: type, originId: o || undefined, destinationId: d || undefined }).then(onDone).catch(e => setMsg(e.message));
+  return (<View style={{ marginTop: 8 }}><Text style={a.mut}>From</Text>{pills(oid, setO)}<Text style={[a.mut, { marginTop: 10 }]}>To</Text>{pills(did, setD)}
+    <Text style={[a.mut, { marginTop: 10 }]}>Vehicle type</Text><View style={a.list}>{['Jeepney', 'UV Express', 'Bus'].map(t => <TouchableOpacity key={t} style={[a.pill, type === t && a.pillOn]} onPress={() => setType(t)}><Text style={type === t ? a.pillTxtOn : a.pillTxt}>{t}</Text></TouchableOpacity>)}</View>
+    {!!msg && <Text style={a.err}>{msg}</Text>}<TouchableOpacity style={a.btn} onPress={save}><Text style={a.btnTxt}>Save route</Text></TouchableOpacity></View>);
+}
+function ManageTerminals({ call, onChange }) { // rename, move or delete a terminal. Routes that use it follow automatically; a terminal still used by a route cannot be deleted.
+  const [terms, load] = useLoad(call, '/api/admin/terminals'), [open, setOpen] = useState(false), [ed, setEd] = useState(null), [name, setName] = useState(''), [pt, setPt] = useState(null), [msg, setMsg] = useState('');
+  const start = t => { setEd(t.id); setName(t.name); setPt([t.lat, t.lng]); setMsg(''); };
+  const save = () => call('/api/admin/terminals/' + ed, 'PUT', { name, lat: pt && pt[0], lng: pt && pt[1] }).then(() => { setEd(null); setMsg('Terminal updated. Routes that use it were updated too.'); load(); onChange && onChange(); }).catch(e => setMsg(e.message));
+  const del = id => call('/api/admin/terminals/' + id, 'DELETE').then(() => { setMsg('Terminal deleted.'); load(); }).catch(e => setMsg(e.message));
+  return (<View style={a.card}><TouchableOpacity onPress={() => setOpen(!open)}><Text style={a.link}>{open ? '− Close' : 'Manage terminals (rename, move, delete)'}</Text></TouchableOpacity>
+    {!!msg && <Text style={a.mut}>{msg}</Text>}
+    {open && (terms || []).map(t => <View key={t.id}><View style={[a.up, { alignItems: 'center' }]}><Text style={[a.b, { flex: 1 }]}>{t.name}</Text>
+        <TouchableOpacity onPress={() => (ed === t.id ? setEd(null) : start(t))}><Text style={[a.link, { marginRight: 14 }]}>{ed === t.id ? 'Cancel' : 'Edit'}</Text></TouchableOpacity><ConfirmLink label="Delete" onConfirm={() => del(t.id)} /></View>
+      {ed === t.id && <><Text style={a.lbl}>Name</Text><TextInput style={a.in} value={name} onChangeText={setName} />
+        <Text style={a.lbl}>Drag the pin, or click the map, to move it.</Text><PickMap key={ed} terms={terms} pt={pt} onPick={(la, lo) => setPt([la, lo])} />
+        <TouchableOpacity style={a.btn} onPress={save}><Text style={a.btnTxt}>Save terminal</Text></TouchableOpacity></>}</View>)}</View>);
 }
 function Fares({ call }) {
   const [d, load] = useLoad(call, '/api/routes');
-  return (<><Text style={a.h}>Fares and trip schedules</Text><AddRoute call={call} reload={load} /><View style={a.list}>{(d || []).map(r => <FareRow key={r.id + '-' + r.fare} call={call} r={r} reload={load} />)}</View></>);
+  return (<><Text style={a.h}>Routes and trip schedules</Text><Text style={a.mut}>Fares are worked out from each route's distance using the rules in Settings (minimum fare for the first km, then a rate per additional km).</Text><AddRoute call={call} reload={load} /><ManageTerminals call={call} onChange={load} /><View style={a.list}>{(d || []).map(r => <FareRow key={r.id + '-' + r.fare} call={call} r={r} reload={load} />)}</View></>);
 }
 function TimePick({ value, onChange }) { // choose the time with + / − buttons and AM/PM: no typing
   const [h24, m] = value.split(':').map(Number), pm = h24 >= 12, h12 = h24 % 12 || 12, pad = n => String(n).padStart(2, '0');
@@ -489,29 +587,29 @@ function TimePick({ value, onChange }) { // choose the time with + / − buttons
     {['AM', 'PM'].map(l => <TouchableOpacity key={l} style={[a.pill, (l === 'PM') === pm && a.pillOn]} onPress={() => set(h12, m, l === 'PM')}><Text style={(l === 'PM') === pm ? a.pillTxtOn : a.pillTxt}>{l}</Text></TouchableOpacity>)}</View>);
 }
 function FareRow({ call, r, reload }) {
-  const [fare, setFare] = useState(String(r.fare)), [time, setTime] = useState('07:00'), [msg, setMsg] = useState('');
+  const [time, setTime] = useState('07:00'), [msg, setMsg] = useState(''), [edit, setEdit] = useState(false);
   const run = (path, method, body) => call(path, method, body).then(() => { setMsg('Saved.'); reload(); }).catch(e => setMsg(e.message));
   const [hh, mm] = time.split(':').map(Number), label = `${hh % 12 || 12}:${String(mm).padStart(2, '0')} ${hh >= 12 ? 'PM' : 'AM'}`;
   return (<View style={[a.card, a.tile]}><Text style={a.b}>{r.origin} → {r.destination}</Text>
-    <Text style={a.lbl}>Regular fare for the full route (₱)</Text>
-    <View style={[a.row, { alignItems: 'center' }]}><TextInput style={[a.in, { flex: 1, marginRight: 12 }]} value={fare} onChangeText={setFare} keyboardType="numeric" />
-      <TouchableOpacity onPress={() => run('/api/admin/routes/' + r.id, 'PUT', { fare: +fare })}><Text style={a.link}>Save fare</Text></TouchableOpacity></View>
+    <Text style={a.mut}>{r.km} km · regular fare <Text style={a.b}>{peso(r.fare)}</Text> · student fare <Text style={a.b}>{peso(r.student_fare)}</Text></Text>
     <Text style={[a.mut, { marginTop: 10 }]}>Add a daily departure time (a new trip is created every day)</Text><TimePick value={time} onChange={setTime} />
     <TouchableOpacity style={a.btn} onPress={() => run('/api/admin/trips', 'POST', { routeId: r.id, time })}><Text style={a.btnTxt}>Add daily trip at {label}</Text></TouchableOpacity>
+    <View style={[a.row, { marginTop: 12 }]}><TouchableOpacity onPress={() => setEdit(!edit)}><Text style={a.link}>{edit ? 'Close editor' : 'Edit stops / vehicle type'}</Text></TouchableOpacity>
+      <ConfirmLink label="Delete route" onConfirm={() => call('/api/admin/routes/' + r.id, 'DELETE').then(res => { setMsg(res.result === 'archived' ? 'Route removed. Its booking history is kept.' : 'Route deleted.'); reload(); }).catch(e => setMsg(e.message))} /></View>
+    {edit && <EditRoute call={call} r={r} onDone={() => { setEdit(false); reload(); }} />}
     {!!msg && <Text style={a.mut}>{msg}</Text>}</View>);
 }
 
 function AddRoute({ call, reload }) { // pick terminals from a list (new ones are placed by clicking the map): no typing coordinates
-  const [terms, loadT] = useLoad(call, '/api/admin/terminals'), [o, setO] = useState(null), [d, setD] = useState(null), [type, setType] = useState('Jeepney'), [fare, setFare] = useState(''), [msg, setMsg] = useState(''), [open, setOpen] = useState(false);
-  const save = () => call('/api/admin/routes', 'POST', { originId: o, destinationId: d, vehicle_type: type, fare })
-    .then(() => { setMsg('Route added. Next: approve a vehicle for it in the Vehicles tab.'); setO(null); setD(null); setFare(''); setOpen(false); reload(); }).catch(e => setMsg(e.message));
+  const [terms, loadT] = useLoad(call, '/api/admin/terminals'), [o, setO] = useState(null), [d, setD] = useState(null), [type, setType] = useState('Jeepney'), [msg, setMsg] = useState(''), [open, setOpen] = useState(false);
+  const save = () => call('/api/admin/routes', 'POST', { originId: o, destinationId: d, vehicle_type: type })
+    .then(() => { setMsg('Route added. Next: approve a vehicle for it in the Vehicles tab.'); setO(null); setD(null); setOpen(false); reload(); }).catch(e => setMsg(e.message));
   const pills = (val, set) => <View style={a.list}>{(terms || []).map(t => <TouchableOpacity key={t.id} style={[a.pill, val === t.id && a.pillOn]} onPress={() => set(t.id)}><Text style={val === t.id ? a.pillTxtOn : a.pillTxt}>{t.name}</Text></TouchableOpacity>)}</View>;
   return (<View style={a.card}><TouchableOpacity onPress={() => setOpen(!open)}><Text style={a.link}>{open ? '− Close' : '+ Add a new route'}</Text></TouchableOpacity>
     {!!msg && <Text style={a.mut}>{msg}</Text>}
     {open && <><Text style={[a.mut, { marginTop: 10 }]}>From (origin terminal)</Text>{pills(o, setO)}
       <Text style={[a.mut, { marginTop: 10 }]}>To (destination terminal)</Text>{pills(d, setD)}
       <Text style={[a.mut, { marginTop: 10 }]}>Vehicle type</Text><View style={a.list}>{['Jeepney', 'UV Express', 'Bus'].map(t => <TouchableOpacity key={t} style={[a.pill, type === t && a.pillOn]} onPress={() => setType(t)}><Text style={type === t ? a.pillTxtOn : a.pillTxt}>{t}</Text></TouchableOpacity>)}</View>
-      <Text style={a.lbl}>Regular fare for the full route (₱)</Text><TextInput style={a.in} placeholder="e.g. 60" keyboardType="numeric" value={fare} onChangeText={setFare} />
       <TouchableOpacity style={a.btn} onPress={save}><Text style={a.btnTxt}>Add route</Text></TouchableOpacity>
       <NewTerminal call={call} terms={terms || []} reload={loadT} /></>}</View>);
 }
@@ -533,7 +631,7 @@ function NewTerminal({ call, terms, reload }) { // 1) search the place by name, 
       <TouchableOpacity style={a.btn} onPress={save}><Text style={a.btnTxt}>Save terminal</Text></TouchableOpacity></>}</View>);
 }
 function PickMap({ terms, pt, onPick }) { // web map with a draggable pin. Existing terminals show as blue dots. The pin jumps here when a search result is chosen.
-  const el = useRef(null), st = useRef({}), pick = useRef(onPick); pick.current = onPick;
+  const el = useRef(null), st = useRef({}), pick = useRef(onPick), start = useRef(pt); pick.current = onPick;
   const place = (lat, lng, zoom) => {
     const { L, map } = st.current; if (!map) return;
     if (st.current.pin) st.current.pin.setLatLng([lat, lng]);
@@ -554,7 +652,7 @@ function PickMap({ terms, pt, onPick }) { // web map with a draggable pin. Exist
       terms.forEach(t => L.circleMarker([t.lat, t.lng], { radius: 6, color: '#2563EB', fillColor: '#93B4FF', fillOpacity: 1 }).bindTooltip(t.name).addTo(map));
       if (terms.length > 1) map.fitBounds(L.latLngBounds(terms.map(t => [t.lat, t.lng])), { padding: [30, 30] });
       map.on('click', e => { st.current.skip = true; place(e.latlng.lat, e.latlng.lng, 0); pick.current(e.latlng.lat, e.latlng.lng); });
-      st.current.map = map; st.current.L = L; setTimeout(() => { if (!dead) map.invalidateSize(); }, 300);
+      st.current.map = map; st.current.L = L; if (start.current) place(start.current[0], start.current[1], 16); setTimeout(() => { if (!dead) map.invalidateSize(); }, 300);
     });
     return () => { dead = true; if (st.current.map) st.current.map.remove(); st.current = {}; };
   }, []);
@@ -590,7 +688,7 @@ function VehicleForm({ call, reload }) {
     {!!msg && <Text style={a.mut}>{msg}</Text>}<TouchableOpacity style={a.btn} onPress={save}><Text style={a.btnTxt}>Add vehicle</Text></TouchableOpacity></View>);
 }
 function VehicleCard({ call, v, crew, routes, reload }) {
-  const [msg, setMsg] = useState('');
+  const [msg, setMsg] = useState(''), [edit, setEdit] = useState(false), [plate, setPlate] = useState(v.plate), [cap, setCap] = useState(String(v.capacity));
   const run = (path, method, body) => call(path, method, body).then(() => { setMsg(''); reload(); }).catch(e => setMsg(e.message));
   const assign = (k, id) => run('/api/admin/vehicles/' + v.id, 'PUT', { driver_id: v.driver_id, conductor_id: v.conductor_id, [k]: id });
   const pick = (role, k) => <View style={a.list}>{[{ id: null, name: 'None' }, ...crew.filter(c => c.role === role)].map(c =>
@@ -600,6 +698,11 @@ function VehicleCard({ call, v, crew, routes, reload }) {
     <Text style={[a.mut, { marginTop: 10 }]}>Approved routes (tap to add or remove)</Text>
     <View style={a.list}>{routes.map(r => { const on = v.routes.includes(r.id); return (<TouchableOpacity key={r.id} style={[a.pill, on && a.pillOn]} onPress={() => run(`/api/admin/vehicles/${v.id}/routes/${r.id}`, 'PUT', { approved: !on })}>
       <Text style={on ? a.pillTxtOn : a.pillTxt}>{r.origin} → {r.destination}</Text></TouchableOpacity>); })}</View>
+    <View style={[a.row, { marginTop: 12 }]}><TouchableOpacity onPress={() => setEdit(!edit)}><Text style={a.link}>{edit ? 'Close editor' : 'Edit plate / seats'}</Text></TouchableOpacity>
+      <ConfirmLink label="Remove vehicle" onConfirm={() => call('/api/admin/vehicles/' + v.id, 'DELETE').then(reload).catch(e => setMsg(e.message))} /></View>
+    {edit && <><Text style={a.lbl}>Plate number</Text><TextInput style={a.in} autoCapitalize="characters" value={plate} onChangeText={setPlate} />
+      <Text style={a.lbl}>Number of passenger seats</Text><TextInput style={a.in} keyboardType="numeric" value={cap} onChangeText={setCap} />
+      <TouchableOpacity style={a.btn} onPress={() => run(`/api/admin/vehicles/${v.id}/details`, 'PUT', { plate, capacity: cap }).then(() => setEdit(false))}><Text style={a.btnTxt}>Save changes</Text></TouchableOpacity></>}
     {!!msg && <Text style={a.err}>{msg}</Text>}</View>);
 }
 
@@ -619,6 +722,7 @@ function Auth({ onLogin }) {
     <TextInput style={s.in} placeholder="Password" secureTextEntry value={f.pass} onChangeText={v => setF({ ...f, pass: v })} />
     {!!err && <Text style={s.err}>{err}</Text>}
     <TouchableOpacity style={s.btn} onPress={submit}><Text style={s.btnTxt}>{reg ? 'Register' : 'Log in'}</Text></TouchableOpacity>
+    {!reg && <Text style={[s.mut, { marginTop: 8 }]}>Forgot your password? Ask the administrator to reset it.</Text>}
     <TouchableOpacity onPress={() => { setReg(!reg); setErr(''); }}><Text style={[s.link, { marginTop: 12 }]}>{reg ? 'Have an account? Log in' : 'New student? Register'}</Text></TouchableOpacity>
     <TouchableOpacity onPress={() => setShowConn(!showConn)}><Text style={[s.link, { marginTop: 12 }]}>Connection settings</Text></TouchableOpacity>
     {showConn && <View><Text style={s.mut}>Server address (your computer's IPv4 address, port 4000)</Text>
