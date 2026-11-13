@@ -1,4 +1,4 @@
-// Student PUV Reservation System: simplified DEMO UI. Same Express/MySQL/Socket.IO backend (server.js and schema.sql are unchanged).
+// Student PUV Reservation System: simplified DEMO UI. Same Express/MySQL/Socket.IO backend (see server.js and schema.sql).
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import Constants from 'expo-constants';
 import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
@@ -6,7 +6,7 @@ import { Image, Modal, Platform, SafeAreaView, ScrollView, StyleSheet, Text, Tex
 import { io } from 'socket.io-client';
 
 const host = Platform.OS === 'web' ? 'localhost' : ((Constants.expoConfig && Constants.expoConfig.hostUri) || '').split(':')[0] || '10.0.2.2';
-let API = 'http://' + host + ':4000'; // port 4000 must stay here
+const API = process.env.EXPO_PUBLIC_API_URL || 'http://' + host + ':4000'; // online: set EXPO_PUBLIC_API_URL to the https address of the hosted server; local: port 4000
 let socket = null, tokenNow = null; const NOOP = { on() {}, off() {}, emit() {} };
 const S = () => socket || (tokenNow ? (socket = io(API, { auth: { token: tokenNow } })) : NOOP);
 const peso = n => `₱${Number(n).toFixed(2)}`, hm = t => String(t).slice(0, 5);
@@ -96,19 +96,19 @@ function Shell({ user, onLogout, tabs, tab, setTab, children }) { // phone-sized
 function Student({ call, user, onLogout }) {
   const [screen, setScreen] = useState('search'), [route, setRoute] = useState(null), [trip, setTrip] = useState(null), [rsv, setRsv] = useState(null);
   const open = (k, r) => { setRsv(r); setScreen(k); }, tab = ['search', 'seats'].includes(screen) ? 'search' : 'history';
-  return (<Shell user={user} onLogout={onLogout} tab={tab} setTab={setScreen} tabs={[['search', 'Routes'], ['history', 'My trips']]}>
+  return (<Shell user={user} onLogout={onLogout} tab={tab} setTab={setScreen} tabs={[['search', 'Book a seat'], ['history', 'My trips']]}>
     {screen === 'search' && <Explore call={call} pick={(r, t) => { setRoute(r); setTrip(t); setScreen('seats'); }} />}
     {screen === 'seats' && <Seats call={call} route={route} trip={trip} done={r => r ? open('confirm', r) : setScreen('history')} />}
     {screen === 'confirm' && <Confirm rsv={rsv} open={open} go={setScreen} />}
     {screen === 'history' && <History call={call} open={open} />}
-    {screen === 'track' && <Track rsv={rsv} />}
+    {screen === 'track' && <Track call={call} rsv={rsv} />}
     {screen === 'pay' && <Pay call={call} rsv={rsv} />}
     {screen === 'ticket' && <Ticket call={call} rsv={rsv} />}
   </Shell>);
 }
 
-function Explore({ call, pick }) { // route, live vehicles + ETA, departure times, seats left, fare
-  const cfg = useContext(Cfg), [routes, , err] = useLoad(call, '/api/routes'), [selId, setSelId] = useState(null), [slotId, setSlotId] = useState(null), [buses, setBuses] = useState({}), [showMap, setShowMap] = useState(false);
+function Explore({ call, pick }) { // 1) where to  2) departure time  3) fare + seats left  4) choose a seat
+  const [routes, , err] = useLoad(call, '/api/routes'), [selId, setSelId] = useState(null), [slotId, setSlotId] = useState(null), [buses, setBuses] = useState({}), [showMap, setShowMap] = useState(false);
   const r = routes && (routes.find(x => x.id === selId) || routes[0]);
   const [trips, loadTrips] = useLoad(call, `/api/routes/${r ? r.id : 0}/trips`);
   useEffect(() => { S().on('trips', loadTrips); return () => S().off('trips', loadTrips); }, [loadTrips]);
@@ -120,50 +120,51 @@ function Explore({ call, pick }) { // route, live vehicles + ETA, departure time
   }, [trips]);
   if (!r) return <Text style={s.mut}>{err || 'Loading…'}</Text>;
   const list = trips || [], t = list.find(x => x.id === slotId) || list.find(x => x.status !== 'Ended'), left = t ? t.capacity - t.taken : 0, busList = Object.values(buses);
-  return (<><DiscountCard call={call} />
+  return (<><Text style={s.h}>Where are you going?</Text>
     <Pills items={routes.map(x => [x.id, `${x.origin} → ${x.destination}`])} value={r.id} onPick={id => { setSelId(id); setSlotId(null); }} />
-    {Platform.OS === 'web' && <Btn ghost t={showMap ? 'Hide map' : 'Show map'} onPress={() => setShowMap(!showMap)} />}
-    {showMap && Platform.OS === 'web' ? <RouteMap route={r} buses={busList} /> : <ProgressLine route={r} buses={busList} />}
-    <View style={s.card}>
-      <Text style={s.mut}>You pay</Text><Text style={s.fare}>{peso(r.discount ? r.my_fare : r.fare)}</Text>
-      <Text style={s.mut}>{r.vehicle_type} · {r.km} km</Text>
-      <Text style={s.b}>Regular {peso(r.fare)} · Student {peso(r.student_fare)} ({cfg.student_discount}% off){r.discount ? ' · applied to you' : ' · after verification'}</Text>
-      <Text style={[s.b, { marginTop: 14 }]}>Departures</Text>
+    <View style={s.card}><Text style={s.b}>Pick a departure time</Text>
       <View style={s.pills}>{list.map(x => <TouchableOpacity key={x.id} disabled={x.status === 'Ended'} style={[s.pill, t && t.id === x.id && s.pillOn, x.status === 'Ended' && { opacity: 0.4 }]} onPress={() => setSlotId(x.id)}>
         <Text style={t && t.id === x.id ? s.pillTxtOn : s.pillTxt}>{hm(x.depart_time)}</Text></TouchableOpacity>)}</View>
+      {!list.length && <Text style={s.mut}>No departures yet for this route.</Text>}
       {t && <Text style={left ? s.ok : s.err}>{t.status === 'Ongoing' ? 'On the way · ' : ''}{left ? `${left} of ${t.capacity} seats left` : 'Full'}</Text>}
-      {busList.map(b => <Text key={b.tripId} style={s.b}>Arrives in about {b.etaMin} min · {b.distKm} km to go</Text>)}
-      <Btn t="Choose a seat" off={!t || !left} onPress={() => pick(r, t)} /></View></>);
+      {busList.map(b => <Text key={b.tripId} style={s.b}>The vehicle arrives in about {b.etaMin} min</Text>)}
+      <View style={[s.rowBetween, { marginTop: 12 }]}><View><Text style={s.mut}>You pay</Text><Text style={s.fare}>{peso(r.discount ? r.my_fare : r.fare)}</Text></View><Text style={s.mut}>{r.vehicle_type} · {r.km} km</Text></View>
+      <Text style={s.mut}>Regular {peso(r.fare)} · Student {peso(r.student_fare)}{r.discount ? ' · discount applied' : ''}. The final fare follows the distance you travel.</Text>
+      <Btn t="Choose a seat" off={!t || !left} onPress={() => pick(r, t)} /></View>
+    {busList.length > 0 && !showMap && <ProgressLine route={r} buses={busList} />}
+    {Platform.OS === 'web' && <View style={s.row}><Link t={showMap ? 'Hide map' : 'Show route map'} onPress={() => setShowMap(!showMap)} /></View>}
+    {showMap && Platform.OS === 'web' && <RouteMap route={r} buses={busList} />}
+    <DiscountCard call={call} /></>);
 }
 
 function DiscountCard({ call }) { // the discount is NOT automatic: the student applies, the admin approves
   const cfg = useContext(Cfg), [me, load] = useLoad(call, '/api/me'), [open, setOpen] = useState(false), [f, setF] = useState({ school: '', studentId: '' }), [msg, setMsg] = useState('');
   if (!me || me.discount_status === 'approved') return null;
   const apply = () => call('/api/discount/apply', 'POST', f).then(() => { setMsg(''); setOpen(false); load(); }).catch(e => setMsg(e.message));
-  return (<View style={s.card}><Text style={s.b}>Student discount ({cfg.student_discount}% off)</Text>
-    {me.discount_status === 'pending'
-      ? <><Text style={s.mut}>Waiting for admin approval ({me.school}, ID {me.student_id_no}). You pay the regular fare until then.</Text><Link t="Check status" onPress={load} /></>
-      : <><Text style={s.mut}>{me.discount_status === 'rejected' ? 'Your last application was not approved. Check your details and apply again. ' : 'You pay the regular fare until the admin verifies that you are a student.'}</Text>
-        {open ? <><Field placeholder="School" value={f.school} onChangeText={v => setF({ ...f, school: v })} /><Field placeholder="Student ID number" value={f.studentId} onChangeText={v => setF({ ...f, studentId: v })} />
-          {!!msg && <Text style={s.err}>{msg}</Text>}<Btn t="Submit application" onPress={apply} /></> : <Btn t="Apply for the discount" onPress={() => setOpen(true)} />}</>}</View>);
+  if (me.discount_status === 'pending') return (<View style={s.card}><Text style={s.b}>Student discount: waiting for approval</Text><Text style={s.mut}>{me.school}, ID {me.student_id_no}. You pay the regular fare until it is approved.</Text><View style={s.row}><Link t="Check status" onPress={load} /></View></View>);
+  return (<View style={s.card}><View style={s.rowBetween}><Text style={s.b}>Student? Get {cfg.student_discount}% off</Text><Link t={open ? 'Close' : 'Apply'} onPress={() => setOpen(!open)} /></View>
+    {me.discount_status === 'rejected' && <Text style={s.err}>Your last request was not approved. Check your details and apply again.</Text>}
+    {open && <><Field placeholder="School" value={f.school} onChangeText={v => setF({ ...f, school: v })} /><Field placeholder="Student ID number" value={f.studentId} onChangeText={v => setF({ ...f, studentId: v })} />
+      {!!msg && <Text style={s.err}>{msg}</Text>}<Btn t="Send request" onPress={apply} /></>}</View>);
 }
 
 function RouteMap({ route, buses }) { // web only, opened with "Show map": Leaflet + OpenStreetMap (Chapter 2)
   const el = useRef(null), st = useRef({}), [bad, setBad] = useState(false), [ready, setReady] = useState(0);
   useEffect(() => {
-    if (Platform.OS !== 'web' || route.origin_lat == null) return;
+    if (Platform.OS !== 'web') return;
+    if (![route.origin_lat, route.origin_lng, route.dest_lat, route.dest_lng].every(Number.isFinite)) { setBad(true); return; } // a route without coordinates has no map
     let dead = false;
     import('leaflet').then(mod => {
       const L = mod.default || mod; if (dead || !el.current) return;
       if (!document.getElementById('leaflet-css')) { const l = document.createElement('link'); l.id = 'leaflet-css'; l.rel = 'stylesheet'; l.href = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css'; document.head.appendChild(l); }
-      const o = [route.origin_lat, route.origin_lng], d = [route.dest_lat, route.dest_lng], road = route.path && route.path.length > 1, map = L.map(el.current);
+      const o = [route.origin_lat, route.origin_lng], d = [route.dest_lat, route.dest_lng], pts = (route.path || []).filter(c => Array.isArray(c) && Number.isFinite(c[0]) && Number.isFinite(c[1])), road = pts.length > 1, map = L.map(el.current);
       L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 18, attribution: '© OpenStreetMap contributors · Routing: OSRM' }).addTo(map).once('tileerror', () => setBad(true));
-      const line = L.polyline(road ? route.path : [o, d], { color: C.accent, weight: 5 }).addTo(map);
+      const line = L.polyline(road ? pts : [o, d], { color: C.accent, weight: 5 }).addTo(map);
       const fit = () => { if (dead) return; try { map.invalidateSize(); map.fitBounds(line.getBounds(), { padding: [40, 40] }); } catch (e) {} };
       fit(); setTimeout(fit, 300); setTimeout(fit, 1000);
       [[o, route.origin], [d, route.destination]].forEach(([p, n]) => L.circleMarker(p, { radius: 8, color: C.ink, fillColor: C.ink, fillOpacity: 1 }).bindTooltip(n, { permanent: true, direction: 'bottom' }).addTo(map));
       st.current = { L, map }; setReady(x => x + 1);
-    });
+    }).catch(() => setBad(true));
     return () => { dead = true; if (st.current.map) st.current.map.remove(); st.current = {}; };
   }, [route.id]);
   useEffect(() => { // one marker per running vehicle
@@ -176,7 +177,7 @@ function RouteMap({ route, buses }) { // web only, opened with "Show map": Leafl
       Object.keys(vehs).forEach(k => { if (!seen[k]) { vehs[k].remove(); delete vehs[k]; } });
     } catch (e) {}
   }, [buses, ready]);
-  if (Platform.OS === 'web') return (<>{React.createElement('div', { ref: el, style: { height: 260, width: '100%', borderRadius: 12, overflow: 'hidden', background: C.line, marginBottom: 12 } })}{bad && <Text style={s.err}>Map tiles could not load. Check your internet connection.</Text>}</>);
+  if (Platform.OS === 'web') return (<>{React.createElement('div', { ref: el, style: { height: 260, width: '100%', borderRadius: 12, overflow: 'hidden', background: C.line, marginBottom: 12 } })}{bad && <Text style={s.err}>The map could not be shown. Check your internet connection.</Text>}</>);
   return null;
 }
 
@@ -201,7 +202,7 @@ function Seats({ call, route, trip, done }) { // seat vacancy updates live when 
   if (!d) return <Text style={s.mut}>Loading…</Text>;
   const reserve = () => call('/api/reservations', 'POST', { tripId: trip.id, seat }).then(() => call('/api/reservations').then(list => done(list.find(x => x.trip_id === trip.id && x.seat_no === seat && x.status === 'Reserved')))).catch(e => { setMsg(e.message); setSeat(null); load(); });
   return (<><Text style={s.h}>Pick a seat · {hm(trip.depart_time)}</Text>
-    <Text style={s.mut}>Fare {peso(route.my_fare)} · {d.type}. We picked the first free seat; tap another to change it. Pay within 10 minutes or the seat is released.</Text>
+    <Text style={s.mut}>Estimated fare {peso(route.my_fare)} · {d.type} · pay within 10 minutes or the seat is released.</Text>
     {!!msg && <Text style={s.err}>{msg}</Text>}
     <SeatMap type={d.type} capacity={d.capacity} onTap={n => { if (!d.taken.includes(n)) setSeat(n); }} look={n => d.taken.includes(n) ? [s.taken, C.mute] : seat === n ? [s.pick, '#fff'] : [null, C.ink]} />
     <View style={s.row}><Text style={s.mut}>□ free</Text><Text style={s.mut}>▩ taken</Text><Text style={s.b}>■ your seat</Text></View>
@@ -218,19 +219,18 @@ function Confirm({ rsv, open, go }) { // shown right after reserving: reference 
     <Btn t={`Pay ${peso(rsv.fare)} now`} onPress={() => open('pay', rsv)} /><Btn ghost t="Pay later (My trips)" onPress={() => go('history')} /></>);
 }
 
-function History({ call, open }) {
-  const [d, load] = useLoad(call, '/api/reservations');
-  const label = { Reserved: 'Awaiting payment', Paid: 'Paid', Boarded: 'Boarded', Alighted: 'Completed', NoShow: 'Missed pickup', Cancelled: 'Cancelled' };
-  return (<><Text style={s.h}>My reservations</Text>{d && !d.length && <Text style={s.mut}>No reservations yet.</Text>}
-    {(d || []).map(r => <View key={r.id} style={s.card}>
-      <Text style={s.b}>RSV{1000 + r.id} · {r.origin} → {r.destination}</Text>
-      <Text style={s.mut}>{r.trip_day} {hm(r.depart_time)} · Seat {r.seat_no} · {peso(r.fare)} · {r.status === 'Cancelled' && r.cancel_reason === 'expired' ? 'Expired (not paid in 10 minutes)' : label[r.status]}</Text>
-      {r.status === 'Reserved' && r.seconds_left != null && <Countdown secs={r.seconds_left} onEnd={load} />}
-      {['Reserved', 'Paid'].includes(r.status) && <View style={s.row}>
-        {r.status === 'Reserved' ? <Link t="Pay now" onPress={() => open('pay', r)} /> : <Link t="E-ticket" onPress={() => open('ticket', r)} />}
-        <Link t="Track vehicle" onPress={() => open('track', r)} />
-        {r.status === 'Reserved' && <Link danger t="Cancel" onPress={() => call('/api/reservations/' + r.id, 'DELETE').then(load)} />}</View>}
-    </View>)}</>);
+function History({ call, open }) { // active reservations first with ONE clear action; past trips are one tap away
+  const [d, load] = useLoad(call, '/api/reservations'), [showPast, setShowPast] = useState(false);
+  const label = { Reserved: 'Waiting for payment', Paid: 'Paid. Ready to board', Boarded: 'On board', Alighted: 'Completed', NoShow: 'Missed pickup', Cancelled: 'Cancelled' };
+  const live = (d || []).filter(r => ['Reserved', 'Paid', 'Boarded'].includes(r.status)), past = (d || []).filter(r => !live.includes(r));
+  const head = r => <><Text style={s.b}>{r.origin} → {r.destination}</Text><Text style={s.mut}>{r.trip_day} {hm(r.depart_time)} · Seat {r.seat_no} · {peso(r.fare)}</Text></>;
+  return (<><Text style={s.h}>My trips</Text>{d && !d.length && <Text style={s.mut}>No reservations yet. Tap "Book a seat" to start.</Text>}
+    {live.map(r => <View key={r.id} style={s.card}>{head(r)}<Text style={r.status === 'Reserved' ? s.err : s.ok}>{label[r.status]}</Text>
+      {r.status === 'Reserved' && <>{r.seconds_left != null && <Countdown secs={r.seconds_left} onEnd={load} />}<Btn t="Pay now" onPress={() => open('pay', r)} /></>}
+      {r.status === 'Paid' && <Btn t="Show e-ticket" onPress={() => open('ticket', r)} />}
+      <View style={s.row}><Link t="Track vehicle" onPress={() => open('track', r)} />{r.status === 'Reserved' && <Link danger t="Cancel" onPress={() => call('/api/reservations/' + r.id, 'DELETE').then(load)} />}</View></View>)}
+    {past.length > 0 && <View style={s.row}><Link t={showPast ? 'Hide past trips' : `Show past trips (${past.length})`} onPress={() => setShowPast(!showPast)} /></View>}
+    {showPast && past.map(r => <View key={r.id} style={s.card}>{head(r)}<Text style={s.mut}>{r.status === 'Cancelled' && r.cancel_reason === 'expired' ? 'Expired (not paid in 10 minutes)' : label[r.status]}</Text></View>)}</>);
 }
 
 function Pay({ call, rsv }) { // SANDBOX gateway: simulated test mode, no real money
@@ -254,8 +254,10 @@ function Ticket({ call, rsv }) {
       <Text style={s.mut}>{rsv.origin} → {rsv.destination} · {hm(rsv.depart_time)} · Seat {rsv.seat_no}</Text><Who r={rsv} /><Text style={s.mut}>Show this QR to the driver when boarding. It works once.</Text></View>}</>);
 }
 
-function Track({ rsv }) { // the driver's GPS position and the server-computed ETA arrive over Socket.IO
-  const [p, setP] = useState(null), [status, setStatus] = useState(rsv.trip_status), [now, setNow] = useState(Date.now());
+function Track({ call, rsv }) { // the driver's GPS position and the server-computed ETA arrive over Socket.IO
+  const [p, setP] = useState(null), [status, setStatus] = useState(rsv.trip_status), [now, setNow] = useState(Date.now()), [m, setM] = useState(null);
+  const loadM = useCallback(() => call(`/api/reservations/${rsv.id}/meter`).then(setM).catch(() => {}), [call, rsv.id]);
+  useEffect(() => { loadM(); const id = setInterval(loadM, 5000); return () => clearInterval(id); }, [loadM]); // live fare while riding
   useEffect(() => { const id = setInterval(() => setNow(Date.now()), 30000); return () => clearInterval(id); }, []);
   useEffect(() => {
     const onLoc = d => d.tripId === rsv.trip_id && setP(d), onStatus = d => d.tripId === rsv.trip_id && setStatus(d.status);
@@ -265,6 +267,8 @@ function Track({ rsv }) { // the driver's GPS position and the server-computed E
   const mins = Math.round((new Date(`${String(rsv.trip_day).slice(0, 10)}T${hm(rsv.depart_time)}:00`) - now) / 60000); // NaN (no banner) if the date cannot be read
   const note = status === 'Scheduled' && mins > 0 && mins <= 15 ? `Reminder: your trip leaves in ${mins} min. Head to ${rsv.origin} now.` : status === 'Ongoing' && p && p.etaMin > 0 && p.etaMin <= 5 ? `Almost there: arriving at ${rsv.destination} in about ${p.etaMin} min.` : null;
   return (<><Text style={s.h}>Live tracking · {hm(rsv.depart_time)} trip</Text>{!!note && <View style={s.alert}><Text style={s.alertTxt}>{note}</Text></View>}<Who r={rsv} />
+    {m && m.status === 'Boarded' && <View style={s.card}><Text style={s.mut}>Your fare so far</Text><Text style={s.fare}>{peso(m.fare)}</Text><Text style={s.mut}>{m.km} km travelled. The fare grows with the distance and is final when you get off.</Text></View>}
+    {m && m.status === 'Alighted' && <View style={s.card}><Text style={s.b}>Trip complete</Text><Text style={s.fare}>{peso(m.fare)}</Text><Text style={s.mut}>{m.km} km travelled{m.refund > 0 ? `. ${peso(m.refund)} of your prepaid fare will be returned.` : '.'}</Text></View>}
     {status === 'Scheduled' && <Text style={s.mut}>The driver has not started this trip yet.</Text>}
     {status === 'Ended' && <Text style={s.b}>This trip has ended.</Text>}
     {status === 'Ongoing' && !p && <Text style={s.mut}>Waiting for the first GPS signal…</Text>}
@@ -276,8 +280,8 @@ function Track({ rsv }) { // the driver's GPS position and the server-computed E
 // ================= DRIVER / CONDUCTOR =================
 const PAX = cfg => [['Regular', 0], ['Student', cfg.student_discount / 100], ['Senior/PWD', cfg.senior_discount / 100]];
 
-function Crew({ call, user, onLogout }) {
-  const [trips, load] = useLoad(call, '/api/driver/trips'), [opts] = useLoad(call, '/api/crew/routes'), [activeId, setActiveId] = useState(null), [sharing, setSharing] = useState(null), [err, setErr] = useState(''), [tab, setTab] = useState('trip');
+function Crew({ call, user, onLogout }) { // Trip: start or open a trip. Seats: who is on board. Scan tickets: check QR e-tickets.
+  const [trips, load] = useLoad(call, '/api/driver/trips'), [opts] = useLoad(call, '/api/crew/routes'), [activeId, setActiveId] = useState(null), [sharing, setSharing] = useState(null), [err, setErr] = useState(''), [tab, setTab] = useState('trip'), [extra, setExtra] = useState(false);
   const active = trips && trips.find(x => x.id === activeId);
   useEffect(() => { // demo GPS: the vehicle drives along the road while the trip is Ongoing
     if (!sharing) return;
@@ -286,52 +290,56 @@ function Crew({ call, user, onLogout }) {
       S().emit('gps', { tripId: sharing.id, lat: P[i][0] + (P[i + 1][0] - P[i][0]) * f, lng: P[i][1] + (P[i + 1][1] - P[i][1]) * f }); }, 2000);
     return () => clearInterval(id);
   }, [sharing]);
-  const setStatus = (t, status) => call(`/api/trips/${t.id}/status`, 'POST', { status }).then(() => { if (status === 'Ongoing') { setActiveId(t.id); setSharing(t); } else { setSharing(null); setActiveId(null); } load(); }).catch(e => setErr(e.message));
+  const openTrip = t => { setActiveId(t.id); if (t.status === 'Ongoing') setSharing(t); setTab('seats'); };
+  const setStatus = (t, status) => call(`/api/trips/${t.id}/status`, 'POST', { status }).then(() => { setErr(''); if (status === 'Ongoing') openTrip({ ...t, status }); else { setSharing(null); setActiveId(null); setTab('trip'); } load(); }).catch(e => setErr(e.message));
   const startNow = o => call('/api/crew/trips', 'POST', { vehicleId: o.vehicle_id, routeId: o.route_id }).then(r => call('/api/driver/trips').then(list => {
-    const t = list.find(x => x.id === r.id); load(); setActiveId(r.id); setErr(''); if (t) setSharing(t); })).catch(e => setErr(e.message));
-  return (<Shell user={user} onLogout={onLogout} tab={tab} setTab={setTab} tabs={[['trip', 'Trip'], ['seats', 'Seats'], ['scan', 'Scan']]}>
+    const t = list.find(x => x.id === r.id); load(); setErr(''); setExtra(false); if (t) openTrip(t); })).catch(e => setErr(e.message));
+  return (<Shell user={user} onLogout={onLogout} tab={tab} setTab={setTab} tabs={[['trip', 'Trip'], ['seats', 'Seats'], ['scan', 'Scan tickets']]}>
     {tab === 'trip' ? <>
-      {!!err && <Text style={s.err}>{err}</Text>}{sharing && <Text style={s.ok}>Sharing vehicle location (demo GPS)</Text>}
-      <Text style={s.h}>Start a trip now</Text>{opts && !opts.length && <Text style={s.mut}>No approved routes for your vehicle yet. Ask the admin to approve one.</Text>}
-      {(opts || []).map(o => <View key={o.vehicle_id + '-' + o.route_id} style={s.card}><Text style={s.b}>{o.origin} → {o.destination}</Text><Text style={s.mut}>{o.vehicle_type} · {o.plate}</Text><Btn t="Start now" onPress={() => startNow(o)} /></View>)}
-      <Text style={[s.h, { marginTop: 8 }]}>Today's trips</Text>
-      {(trips || []).map(t => <View key={t.id} style={s.card}><Text style={s.b}>{hm(t.depart_time)} · {t.origin} → {t.destination}</Text><Text style={s.mut}>{t.status} · {t.route_km} km</Text>
-        {t.status !== 'Ended' && <View style={s.row}><Link t={activeId === t.id ? '✔ Working on this trip' : 'Work on this trip'} onPress={() => setActiveId(t.id)} />
-          {t.status === 'Scheduled' && <Link t="Start trip" onPress={() => setStatus(t, 'Ongoing')} />}{t.status === 'Ongoing' && <Link danger t="End trip" onPress={() => setStatus(t, 'Ended')} />}</View>}</View>)}</>
-    : !active ? <Text style={s.mut}>Open a trip first: Trip tab, then "Work on this trip".</Text>
-    : <><Text style={s.mut}>{hm(active.depart_time)} · {active.origin} → {active.destination} · {active.status}</Text>
+      {!!err && <Text style={s.err}>{err}</Text>}{sharing && <Text style={s.ok}>Trip running. Sharing the vehicle location (demo GPS).</Text>}
+      <Text style={s.h}>Today's trips</Text>{trips && !trips.length && <Text style={s.mut}>No trips scheduled for you today.</Text>}
+      {(trips || []).map(t => <View key={t.id} style={s.card}><Text style={s.b}>{hm(t.depart_time)} · {t.origin} → {t.destination}</Text><Text style={s.mut}>{t.status === 'Scheduled' ? 'Not started' : t.status === 'Ongoing' ? 'Running' : 'Finished'} · {t.route_km} km</Text>
+        {t.status === 'Scheduled' && <Btn t="Start trip" onPress={() => setStatus(t, 'Ongoing')} />}
+        {t.status === 'Ongoing' && <><Btn t="Open seats" onPress={() => openTrip(t)} /><View style={s.row}><ConfirmLink label="End trip" onConfirm={() => setStatus(t, 'Ended')} /></View></>}</View>)}
+      <View style={s.row}><Link t={extra ? 'Close' : 'Start an extra trip now'} onPress={() => setExtra(!extra)} /></View>
+      {extra && <>{opts && !opts.length && <Text style={s.mut}>No approved routes for your vehicle yet. Ask the admin to approve one.</Text>}
+        {(opts || []).map(o => <View key={o.vehicle_id + '-' + o.route_id} style={s.card}><Text style={s.b}>{o.origin} → {o.destination}</Text><Text style={s.mut}>{o.vehicle_type} · {o.plate}</Text><Btn t="Start now" onPress={() => startNow(o)} /></View>)}</>}</>
+    : !active ? <Text style={s.mut}>Start a trip first: go to the Trip tab and tap "Start trip".</Text>
+    : <><View style={s.rowBetween}><Text style={s.b}>{hm(active.depart_time)} · {active.origin} → {active.destination}</Text>{active.status === 'Ongoing' && <ConfirmLink label="End trip" onConfirm={() => setStatus(active, 'Ended')} />}</View>
       {tab === 'seats' ? <SeatManager key={active.id} call={call} trip={active} /> : <Scan call={call} live={active} />}</>}
   </Shell>);
 }
 
-function SeatManager({ call, trip }) { // tap free seats = walk-in passengers (cash); tap an occupied seat = board / get off
-  const cfg = useContext(Cfg), PX = PAX(cfg), total = Math.max(1, trip.route_km || 1);
+function SeatManager({ call, trip }) { // tap free seats = walk-in passengers (cash); tap an occupied seat = board / get off. Every fare follows the distance that passenger travels.
+  const cfg = useContext(Cfg), PX = PAX(cfg);
   const [seats, loadS] = useLoad(call, `/api/trips/${trip.id}/seats`), [pax, loadP] = useLoad(call, `/api/trips/${trip.id}/passengers`);
-  const [picked, setPicked] = useState([]), [occ, setOcc] = useState(null), [type, setType] = useState(0), [km, setKm] = useState(total), [msg, setMsg] = useState('');
+  const [picked, setPicked] = useState([]), [occ, setOcc] = useState(null), [type, setType] = useState(0), [msg, setMsg] = useState(''), [note, setNote] = useState('');
   const reload = useCallback(() => { loadS(); loadP(); }, [loadS, loadP]);
-  useEffect(() => { S().emit('join', trip.id); S().on('seats', reload); return () => S().off('seats', reload); }, [trip.id, reload]);
+  useEffect(() => { S().emit('join', trip.id); S().on('seats', reload); const id = setInterval(loadP, 5000); return () => { S().off('seats', reload); clearInterval(id); }; }, [trip.id, reload, loadP]); // live fares refresh every 5 seconds
   if (!seats || !pax) return <Text style={s.mut}>Loading…</Text>;
   const by = {}; pax.forEach(p => { by[p.seat_no] = p; });
-  const mine = picked.filter(n => !by[n]), p = occ && by[occ], per = fareCalc(km, PX[type][1], cfg);
-  const done = pr => pr.then(() => { setPicked([]); setOcc(null); setMsg(''); reload(); }).catch(e => { setPicked([]); setMsg(e.message); reload(); });
-  const tap = n => { setMsg(''); if (by[n]) { setPicked([]); setOcc(n); } else { setOcc(null); setPicked(cur => cur.includes(n) ? cur.filter(x => x !== n) : [...cur, n].sort((x, y) => x - y)); } };
+  const mine = picked.filter(n => !by[n]), p = occ && by[occ], pid = p ? p.id : null; // pid: read the id only when a seat is selected
+  const done = pr => pr.then(() => { setPicked([]); setOcc(null); setMsg(''); setNote(''); reload(); }).catch(e => { setPicked([]); setMsg(e.message); reload(); });
+  const getOff = () => call(`/api/reservations/${pid}/crew`, 'POST', { action: 'alight' }).then(r => { setPicked([]); setOcc(null); setMsg(''); setNote(r.fare != null ? (r.cash ? `Collect ${peso(r.fare)} in cash: final fare for the distance travelled.` : `Final fare ${peso(r.fare)} for the distance travelled.`) : ''); reload(); }).catch(e => { setMsg(e.message); reload(); });
+  const tap = n => { setMsg(''); setNote(''); if (by[n]) { setPicked([]); setOcc(n); } else { setOcc(null); setPicked(cur => cur.includes(n) ? cur.filter(x => x !== n) : [...cur, n].sort((x, y) => x - y)); } };
   const look = n => { const st = by[n] && by[n].status; return [[st === 'Boarded' ? s.pick : st === 'Paid' ? s.paidSeat : st ? s.held : null, mine.includes(n) || occ === n ? s.sel : null], st === 'Boarded' ? '#fff' : C.ink]; };
   return (<><Text style={s.h}>{pax.length} occupied · {seats.capacity - pax.length} free</Text>
-    <Text style={s.mut}>Tap free seats for walk-ins. White = free, dark = on board, yellow = paid online, dashed = reserved and unpaid.</Text>
-    {!!msg && <Text style={s.err}>{msg}</Text>}
+    <Text style={s.mut}>White = free · dark = on board · yellow = paid · dashed = unpaid</Text>
+    {!!msg && <Text style={s.err}>{msg}</Text>}{!!note && <Text style={s.ok}>{note}</Text>}
     <SeatMap type={seats.type} capacity={seats.capacity} onTap={tap} look={look} />
     {mine.length > 0 && <View style={s.card}><Text style={s.b}>Walk-in · seat{mine.length > 1 ? 's' : ''} {mine.join(', ')}</Text>
       <Pills items={PX.map(([l], i) => [i, l])} value={type} onPick={setType} />
-      <View style={s.row}><Text style={s.mut}>Distance: <Text style={s.b}>{km} km</Text> of {+total.toFixed(1)} km</Text><Link t="−" onPress={() => setKm(Math.max(1, Math.floor(km) - 1))} /><Link t="+" onPress={() => setKm(Math.min(total, Math.floor(km) + 1))} /><Link t="Full route" onPress={() => setKm(total)} /></View>
-      <Text style={s.fare}>{peso(per * mine.length)}</Text><Text style={s.mut}>{mine.length} × {peso(per)} · {PX[type][0]}</Text>
-      <Btn t={`Mark ${mine.length} seat${mine.length > 1 ? 's' : ''} occupied`} onPress={() => done(call(`/api/trips/${trip.id}/walkin`, 'POST', { seats: mine, fare: per }))} /></View>}
-    {p && <View style={s.card}><Text style={s.b}>Seat {occ} · {p.name}</Text><Text style={s.mut}>{p.source === 'walkin' ? 'Walk-in, paid cash' : 'Booked online'} · {p.status} · {peso(p.fare)}</Text>
-      {p.status === 'Paid' && <Btn t="Mark boarded" onPress={() => done(call(`/api/reservations/${p.id}/crew`, 'POST', { action: 'board' }))} />}
-      <Btn ghost t="Passenger got off · free this seat" onPress={() => done(call(`/api/reservations/${p.id}/crew`, 'POST', { action: 'alight' }))} /></View>}</>);
+      <Text style={s.mut}>Starts at {peso(fareCalc(0, PX[type][1], cfg))}, then grows with the distance travelled.</Text>
+      <Btn t={`Mark ${mine.length} seat${mine.length > 1 ? 's' : ''} occupied`} onPress={() => done(call(`/api/trips/${trip.id}/walkin`, 'POST', { seats: mine, rate: PX[type][1] }))} /></View>}
+    {p && <View style={s.card}><Text style={s.b}>Seat {occ} · {p.name}</Text><Text style={s.mut}>{p.source === 'walkin' ? 'Walk-in, pays cash' : 'Booked online'} · {p.status}</Text>
+      <Text style={s.fare}>{peso(p.status === 'Boarded' ? p.fare_now : p.fare)}</Text>
+      <Text style={s.mut}>{p.status === 'Boarded' ? `${p.km_now} km travelled so far` : 'Booked fare. It follows the distance after boarding.'}</Text>
+      {p.status === 'Paid' && <Btn t="Mark boarded" onPress={() => done(call(`/api/reservations/${pid}/crew`, 'POST', { action: 'board' }))} />}
+      <Btn ghost t="Passenger got off · free this seat" onPress={getOff} /></View>}</>);
 }
 
 function Scan({ call, live }) { // validates QR e-tickets: camera (web or phone) or type the code
-  const [list, load] = useLoad(call, `/api/trips/${live.id}/passengers`), [code, setCode] = useState(''), [res, setRes] = useState(null), [cam, setCam] = useState(false);
+  const [list, load] = useLoad(call, `/api/trips/${live.id}/passengers`), [code, setCode] = useState(''), [res, setRes] = useState(null), [cam, setCam] = useState(false), [typing, setTyping] = useState(false);
   const check = c => call('/api/tickets/validate', 'POST', { code: c }).then(d => { setRes({ ok: true, t: `✔ ${d.name} · Seat ${d.seat_no} boarded` }); load(); }).catch(e => setRes({ ok: false, t: '✖ ' + e.message }));
   const chk = useRef(), last = useRef({ c: '', t: 0 }); chk.current = check;
   const [perm, askPerm] = useCameraPermissions();
@@ -346,7 +354,8 @@ function Scan({ call, live }) { // validates QR e-tickets: camera (web or phone)
   return (<><Text style={s.h}>Scan e-tickets</Text><Btn t={cam ? 'Stop camera' : 'Scan QR with camera'} onPress={toggleCam} />
     {Platform.OS !== 'web' && cam && <CameraView style={{ height: 280, borderRadius: 12, overflow: 'hidden', marginTop: 8 }} facing="back" barcodeScannerSettings={{ barcodeTypes: ['qr'] }} onBarcodeScanned={({ data }) => onScan(data)} />}
     {Platform.OS === 'web' && cam && React.createElement('div', { id: 'qr-reader', style: { width: '100%', marginTop: 8 } })}
-    <Field placeholder="Or type the ticket code" value={code} onChangeText={setCode} /><Btn ghost t="Validate code" onPress={() => check(code)} />
+    <View style={s.row}><Link t={typing ? 'Hide typing' : 'Type the ticket code instead'} onPress={() => setTyping(!typing)} /></View>
+    {typing && <><Field placeholder="Ticket code" value={code} onChangeText={setCode} /><Btn ghost t="Check code" onPress={() => check(code)} /></>}
     {res && <Text style={[res.ok ? s.ok : s.err, { fontSize: 16, marginTop: 10 }]}>{res.t}</Text>}
     <Text style={[s.h, { marginTop: 20 }]}>Passengers</Text>{list && !list.length && <Text style={s.mut}>No reservations on this trip.</Text>}
     {(list || []).map(p => <Text key={p.seat_no} style={s.mut}>Seat {p.seat_no} · {p.name} · {p.status}</Text>)}</>);
@@ -355,138 +364,165 @@ function Scan({ call, live }) { // validates QR e-tickets: camera (web or phone)
 // ================= ADMIN =================
 function Admin({ call, user, onLogout }) {
   const [tab, setTab] = useState('overview');
-  return (<Shell user={user} onLogout={onLogout} tab={tab} setTab={setTab} tabs={[['overview', 'Overview'], ['fares', 'Fares'], ['veh', 'Vehicles'], ['acct', 'Accounts']]}>
-    {tab === 'overview' ? <Overview call={call} /> : tab === 'fares' ? <Fares call={call} /> : tab === 'acct' ? <Accounts call={call} /> : <Vehicles call={call} />}</Shell>);
+  return (<Shell user={user} onLogout={onLogout} tab={tab} setTab={setTab} tabs={[['overview', 'Overview'], ['routes', 'Routes'], ['veh', 'Vehicles'], ['acct', 'Accounts']]}>
+    {tab === 'overview' ? <Overview call={call} /> : tab === 'routes' ? <Routes call={call} /> : tab === 'acct' ? <Accounts call={call} /> : <Vehicles call={call} />}</Shell>);
 }
 
-function Overview({ call }) {
-  const [d] = useLoad(call, '/api/admin/overview'), [rep] = useLoad(call, '/api/admin/report'), [bk] = useLoad(call, '/api/admin/reservations');
+function Overview({ call }) { // today at a glance; the longer lists are one tap away
+  const [d] = useLoad(call, '/api/admin/overview'), [rep] = useLoad(call, '/api/admin/report'), [bk] = useLoad(call, '/api/admin/reservations'), [more, setMore] = useState(false);
   if (!d) return <Text style={s.mut}>Loading…</Text>;
-  const stats = [['Booked today', d.today_booked], ['Boarded', d.boarded], ['Awaiting payment', d.unpaid], ['Collected', peso(d.revenue)]];
+  const stats = [['Booked today', d.today_booked], ['On board now', d.boarded], ['Waiting to pay', d.unpaid], ['Money collected', peso(d.revenue)]];
   return (<><View style={s.pills}>{stats.map(([l, n]) => <View key={l} style={s.stat}><Text style={s.statNum}>{n}</Text><Text style={s.mut}>{l}</Text></View>)}</View>
-    <Text style={s.h}>Upcoming departures</Text>
-    {d.upcoming.slice(0, 4).map(t => <View key={t.id} style={s.item}><View><Text style={s.b}>{hm(t.depart_time)} · {t.origin} → {t.destination}</Text><Text style={s.mut}>{t.status}</Text></View><Text style={s.b}>{t.booked}/{t.capacity}</Text></View>)}
-    <Text style={[s.h, { marginTop: 16 }]}>Collected by route</Text>
-    {(rep || []).map(r => <View key={r.id} style={s.item}><Text style={s.b}>{r.origin} → {r.destination}</Text><Text style={s.b}>{peso(r.revenue)}</Text></View>)}
-    <Text style={[s.h, { marginTop: 16 }]}>Recent bookings</Text>
-    {(bk || []).slice(0, 8).map(r => <View key={r.id} style={s.item}><View style={{ flex: 1 }}><Text style={s.b}>RSV{1000 + r.id} · {r.name} · Seat {r.seat_no}</Text>
-      <Text style={s.mut}>{r.origin} → {r.destination} · {hm(r.depart_time)} · {peso(r.fare)}</Text></View><Text style={s.mut}>{r.status}{r.pay_status ? ' · paid' : ''}</Text></View>)}</>);
+    {d.refunds > 0 && <Text style={s.mut}>{peso(d.refunds)} to return to students after shorter rides.</Text>}
+    <Text style={[s.h, { marginTop: 12 }]}>Next departures</Text>{!d.upcoming.length && <Text style={s.mut}>No departures scheduled.</Text>}
+    {d.upcoming.slice(0, 4).map(t => <View key={t.id} style={s.item}><View><Text style={s.b}>{hm(t.depart_time)} · {t.origin} → {t.destination}</Text><Text style={s.mut}>{t.status}</Text></View><Text style={s.b}>{t.booked}/{t.capacity} seats</Text></View>)}
+    <View style={s.row}><Link t={more ? 'Hide details' : 'Show income by route and recent bookings'} onPress={() => setMore(!more)} /></View>
+    {more && <><Text style={[s.h, { marginTop: 12 }]}>Money collected by route</Text>{(rep || []).map(r => <View key={r.id} style={s.item}><Text style={s.b}>{r.origin} → {r.destination}</Text><Text style={s.b}>{peso(r.revenue)}</Text></View>)}
+      <Text style={[s.h, { marginTop: 16 }]}>Recent bookings</Text>
+      {(bk || []).slice(0, 8).map(r => <View key={r.id} style={s.item}><View style={{ flex: 1 }}><Text style={s.b}>RSV{1000 + r.id} · {r.name} · Seat {r.seat_no}</Text>
+        <Text style={s.mut}>{r.origin} → {r.destination} · {hm(r.depart_time)} · {peso(r.fare)}</Text></View><Text style={s.mut}>{r.status}{r.pay_status ? ' · paid' : ''}</Text></View>)}</>}</>);
 }
 
-function Fares({ call }) { // fare rules (Settings) + routes with daily departure times
-  const cfg = useContext(Cfg), [cur, loadCur] = useLoad(call, '/api/settings'), [routes, loadR] = useLoad(call, '/api/routes'), [f, setF] = useState(null), [msg, setMsg] = useState('');
-  useEffect(() => { if (cur) setF({ student_discount: String(cur.student_discount), senior_discount: String(cur.senior_discount), min_fare: String(cur.min_fare), base_km: String(cur.base_km), per_km: String(cur.per_km), rounding: cur.rounding }); }, [cur]);
-  if (!f) return <Text style={s.mut}>Loading…</Text>;
-  const save = () => call('/api/admin/settings', 'PUT', f).then(() => { setMsg('Saved. New fares apply right away; existing reservations keep their fare.'); loadCur(); loadR(); }).catch(e => setMsg(e.message));
-  const num = (k, lbl) => <><Text style={s.lbl}>{lbl}</Text><Field keyboardType="numeric" value={f[k]} onChangeText={v => setF({ ...f, [k]: v })} /></>;
-  const fc = { min_fare: +f.min_fare || 0, base_km: +f.base_km || 0, per_km: +f.per_km || 0, rounding: f.rounding }, ex = km => peso(fareCalc(km, 0, fc));
-  return (<><Text style={s.h}>Fare rules</Text><View style={s.card}>
-    {num('student_discount', 'Student discount (%)')}{num('senior_discount', 'Senior / PWD discount (%)')}{num('min_fare', 'Minimum fare (₱)')}{num('base_km', 'Kilometres covered by the minimum fare')}{num('per_km', 'Rate per additional km (₱)')}
-    <Text style={s.lbl}>Rounding</Text><Pills items={[['ceil', 'Round up'], ['nearest', 'Nearest peso'], ['none', 'Centavos']]} value={f.rounding} onPick={k => setF({ ...f, rounding: k })} />
-    <Text style={[s.b, { marginTop: 10 }]}>Regular fare: 4 km {ex(4)} · 5 km {ex(5)} · 10 km {ex(10)} · 20 km {ex(20)}</Text>
-    {!!msg && <Text style={s.mut}>{msg}</Text>}<Btn t="Save fare rules" onPress={save} /></View>
-    <Text style={s.h}>Routes</Text><AddRoute call={call} reload={loadR} />{(routes || []).map(r => <RouteRow key={r.id + '-' + r.fare} call={call} r={r} reload={loadR} />)}</>);
+function Routes({ call }) { // routes first: one short card per route; the fare rules are a one-line summary at the bottom
+  const [routes, loadR] = useLoad(call, '/api/routes'), [adding, setAdding] = useState(false);
+  return (<><View style={s.rowBetween}><Text style={s.h}>Routes</Text><Link t={adding ? 'Close' : '+ Add route'} onPress={() => setAdding(!adding)} /></View>
+    {adding && <AddRoute call={call} done={() => { setAdding(false); loadR(); }} />}
+    {routes && !routes.length && <Text style={s.mut}>No routes yet. Tap "+ Add route".</Text>}
+    {(routes || []).map(r => <RouteRow key={r.id + '-' + r.fare} call={call} r={r} reload={loadR} />)}
+    <FareRules call={call} reload={loadR} /></>);
 }
-function AddRoute({ call, reload }) { // a route = two terminals + a vehicle type; the fare is computed from the distance
+function FareRules({ call, reload }) { // how fares are worked out (applies to every route)
+  const cfg = useContext(Cfg), [open, setOpen] = useState(false), [f, setF] = useState(null), [msg, setMsg] = useState('');
+  useEffect(() => { setF({ student_discount: String(cfg.student_discount), senior_discount: String(cfg.senior_discount), min_fare: String(cfg.min_fare), base_km: String(cfg.base_km), per_km: String(cfg.per_km), rounding: cfg.rounding }); }, [cfg]);
+  const save = () => call('/api/admin/settings', 'PUT', f).then(() => { setMsg('Saved. New fares apply right away.'); reload(); }).catch(e => setMsg(e.message));
+  const num = (k, lbl) => <><Text style={s.lbl}>{lbl}</Text><Field keyboardType="numeric" value={f[k]} onChangeText={v => setF({ ...f, [k]: v })} /></>;
+  const fc = f && { min_fare: +f.min_fare || 0, base_km: +f.base_km || 0, per_km: +f.per_km || 0, rounding: f.rounding }, ex = km => peso(fareCalc(km, 0, fc));
+  return (<View style={[s.card, { marginTop: 8 }]}><View style={s.rowBetween}><Text style={s.b}>How fares work</Text><Link t={open ? 'Close' : 'Change'} onPress={() => setOpen(!open)} /></View>
+    <Text style={s.mut}>{peso(cfg.min_fare)} for the first {cfg.base_km} km, then {peso(cfg.per_km)} for each extra km. Student discount {cfg.student_discount}%, senior/PWD {cfg.senior_discount}%.</Text>
+    {open && f && <View>{num('min_fare', 'Minimum fare (₱)')}{num('base_km', 'Kilometres covered by the minimum fare')}{num('per_km', 'Price for each extra km (₱)')}{num('student_discount', 'Student discount (%)')}{num('senior_discount', 'Senior / PWD discount (%)')}
+      <Text style={s.lbl}>Rounding</Text><Pills items={[['ceil', 'Round up'], ['nearest', 'Nearest peso'], ['none', 'Centavos']]} value={f.rounding} onPick={k => setF({ ...f, rounding: k })} />
+      <Text style={[s.b, { marginTop: 10 }]}>Example: 4 km {ex(4)} · 10 km {ex(10)} · 20 km {ex(20)}</Text>{!!msg && <Text style={s.mut}>{msg}</Text>}<Btn t="Save" onPress={save} /></View>}</View>);
+}
+function AddRoute({ call, done }) { // a route = a start, an end and a vehicle type; the distance and fare are worked out for you
   const [terms, loadT] = useLoad(call, '/api/admin/terminals'), [o, setO] = useState(null), [d, setD] = useState(null), [type, setType] = useState('Jeepney'), [msg, setMsg] = useState(''), [open, setOpen] = useState(false);
-  const add = () => call('/api/admin/routes', 'POST', { originId: o, destinationId: d, vehicle_type: type }).then(() => { setMsg('Route added.'); setO(null); setD(null); reload(); }).catch(e => setMsg(e.message));
-  const items = (terms || []).map(x => [x.id, x.name]);
-  return (<View style={s.card}><Text style={s.b}>Add a route</Text>
-    <Text style={s.lbl}>From</Text><Pills items={items} value={o} onPick={setO} /><Text style={s.lbl}>To</Text><Pills items={items} value={d} onPick={setD} />
-    <Text style={s.lbl}>Vehicle type</Text><Pills items={VT.map(x => [x, x])} value={type} onPick={setType} />
-    {!!msg && <Text style={s.mut}>{msg}</Text>}<Btn t="Add route" off={!o || !d} onPress={add} />
-    <View style={s.row}><Link t={open ? 'Close' : 'Terminal not in the list? Add one'} onPress={() => setOpen(!open)} /></View>
+  const add = () => call('/api/admin/routes', 'POST', { originId: o, destinationId: d, vehicle_type: type }).then(done).catch(e => setMsg(e.message));
+  const items = (terms || []).map(x => [x.id, x.name]), nm = id => { const x = (terms || []).find(y => y.id === id); return x ? x.name : ''; };
+  return (<View style={s.card}><Text style={s.b}>New route</Text>
+    <Text style={s.lbl}>1. Where does it start?</Text><Pills items={items} value={o} onPick={setO} />
+    <Text style={s.lbl}>2. Where does it end?</Text><Pills items={items} value={d} onPick={setD} />
+    <Text style={s.lbl}>3. What vehicle runs it?</Text><Pills items={VT.map(x => [x, x])} value={type} onPick={setType} />
+    {o && d && o !== d && <Text style={s.b}>{nm(o)} → {nm(d)} · {type}</Text>}{o && o === d && <Text style={s.err}>The start and the end must be different places.</Text>}
+    {!!msg && <Text style={s.err}>{msg}</Text>}<Btn t="Save route" off={!o || !d || o === d} onPress={add} />
+    <View style={s.row}><Link t={open ? 'Close' : 'Place not in the list? Add it'} onPress={() => setOpen(!open)} /></View>
     {open && <NewTerminal call={call} done={() => { setOpen(false); loadT(); }} />}</View>);
 }
 function NewTerminal({ call, done }) { // search a place by name, pick the result, name the terminal
   const [text, setText] = useState(''), [res, setRes] = useState([]), [pt, setPt] = useState(null), [name, setName] = useState(''), [msg, setMsg] = useState('');
   const search = () => call('/api/admin/geocode?q=' + encodeURIComponent(text)).then(r => { setRes(r); setMsg(r.length ? '' : 'No place found. Try a more specific name.'); }).catch(e => setMsg(e.message));
-  const save = () => call('/api/admin/terminals', 'POST', { name, lat: pt.lat, lng: pt.lng }).then(done).catch(e => setMsg(e.message));
+  const lat = pt ? pt.lat : null, lng = pt ? pt.lng : null; // read only when a place is picked
+  const save = () => call('/api/admin/terminals', 'POST', { name, lat, lng }).then(done).catch(e => setMsg(e.message));
   return (<View style={{ marginTop: 8 }}><Field placeholder="Search a place, e.g. Bacong town proper" value={text} onChangeText={setText} /><Btn ghost t="Search" onPress={search} />
     {res.map((x, i) => <TouchableOpacity key={i} onPress={() => { setPt(x); setName(x.name.split(',')[0]); }}><Text style={[s.mut, pt === x && { color: C.accent, fontWeight: '700' }]}>• {x.name}</Text></TouchableOpacity>)}
     {pt && <><Field placeholder="Terminal name" value={name} onChangeText={setName} /><Btn t="Save terminal" off={!name.trim()} onPress={save} /></>}{!!msg && <Text style={s.err}>{msg}</Text>}</View>);
 }
 function RouteRow({ call, r, reload }) {
-  const [time, setTime] = useState('07:00'), [msg, setMsg] = useState('');
+  const [open, setOpen] = useState(false), [time, setTime] = useState('07:00'), [msg, setMsg] = useState('');
   const run = (path, method, body, ok) => call(path, method, body).then(() => { setMsg(ok); reload(); }).catch(e => setMsg(e.message));
-  return (<View style={s.card}><Text style={s.b}>{r.origin} → {r.destination}</Text><Text style={s.mut}>{r.km} km · regular {peso(r.fare)} · student {peso(r.student_fare)}</Text>
-    <Text style={[s.lbl, { marginTop: 10 }]}>Add a daily departure (24-hour, e.g. 07:30)</Text><Field value={time} onChangeText={setTime} />
-    <Btn t={`Add daily trip at ${time}`} onPress={() => run('/api/admin/trips', 'POST', { routeId: r.id, time }, 'Daily trip added.')} />
-    <View style={s.row}><ConfirmLink label="Delete route" onConfirm={() => run('/api/admin/routes/' + r.id, 'DELETE', undefined, 'Route removed.')} /></View>
+  return (<View style={s.card}><View style={s.rowBetween}><View style={{ flex: 1 }}><Text style={s.b}>{r.origin} → {r.destination}</Text>
+      <Text style={s.mut}>{r.vehicle_type} · {r.km} km · full fare {peso(r.fare)} (student {peso(r.student_fare)})</Text></View><Link t={open ? 'Close' : 'Manage'} onPress={() => setOpen(!open)} /></View>
+    {open && <View style={{ marginTop: 8 }}><Text style={s.lbl}>Add a daily departure (24-hour, e.g. 07:30)</Text>
+      <Field value={time} onChangeText={setTime} /><Btn t={`Add the ${time} departure`} onPress={() => run('/api/admin/trips', 'POST', { routeId: r.id, time }, 'Departure added.')} />
+      <View style={s.row}><ConfirmLink label="Delete this route" onConfirm={() => run('/api/admin/routes/' + r.id, 'DELETE', undefined, 'Route removed.')} /></View></View>}
     {!!msg && <Text style={s.mut}>{msg}</Text>}</View>);
 }
 
-function Vehicles({ call }) {
-  const [vs, load] = useLoad(call, '/api/admin/vehicles'), [crew] = useLoad(call, '/api/admin/crew'), [routes] = useLoad(call, '/api/routes');
-  const [plate, setPlate] = useState(''), [type, setType] = useState('Jeepney'), [cap, setCap] = useState(String(PRESETS.Jeepney[1])), [msg, setMsg] = useState('');
+function Vehicles({ call }) { // one short card per vehicle; everything else opens under "Manage"
+  const [vs, load] = useLoad(call, '/api/admin/vehicles'), [crew] = useLoad(call, '/api/admin/crew'), [routes] = useLoad(call, '/api/routes'), [adding, setAdding] = useState(false);
+  return (<><View style={s.rowBetween}><Text style={s.h}>Vehicles</Text><Link t={adding ? 'Close' : '+ Add vehicle'} onPress={() => setAdding(!adding)} /></View>
+    {adding && <AddVehicle call={call} done={() => { setAdding(false); load(); }} />}
+    {vs && !vs.length && <Text style={s.mut}>No vehicles yet. Tap "+ Add vehicle".</Text>}
+    {(vs || []).map(v => <VehicleCard key={v.id} call={call} v={v} crew={crew || []} routes={routes || []} reload={load} />)}</>);
+}
+function AddVehicle({ call, done }) {
+  const [plate, setPlate] = useState(''), [type, setType] = useState('Jeepney'), [cap, setCap] = useState(String(PRESETS.Jeepney[1])), [msg, setMsg] = useState(''), [prev, setPrev] = useState(false);
   const pickType = x => { setType(x); setCap(String(PRESETS[x][1])); };
-  const add = () => call('/api/admin/vehicles', 'POST', { plate, capacity: cap, vehicle_type: type }).then(() => { setMsg('Vehicle added.'); setPlate(''); load(); }).catch(e => setMsg(e.message));
-  return (<><Text style={s.h}>Add a vehicle</Text><View style={s.card}><Field autoCapitalize="characters" placeholder="Plate number, e.g. NAB 1234" value={plate} onChangeText={setPlate} />
-    <Text style={s.lbl}>Vehicle type</Text><Pills items={VT.map(x => [x, x])} value={type} onPick={pickType} />
-    <Text style={s.lbl}>Passenger seats (not counting the driver): pick one or type your own</Text>
-    <Pills items={PRESETS[type].map(x => [x, String(x)])} value={+cap} onPick={x => setCap(String(x))} /><Field keyboardType="numeric" placeholder="Seats (1-60)" value={cap} onChangeText={setCap} />
-    <Text style={s.lbl}>Seat map students will see</Text><SeatMap type={type} capacity={Math.max(0, Math.min(60, +cap || 0))} look={() => [null, C.ink]} onTap={() => {}} />
-    {!!msg && <Text style={s.mut}>{msg}</Text>}<Btn t="Add vehicle" onPress={add} /></View>
-    <Text style={s.h}>Vehicles</Text>{(vs || []).map(v => <VehicleCard key={v.id} call={call} v={v} crew={crew || []} routes={routes || []} reload={load} />)}</>);
+  const add = () => call('/api/admin/vehicles', 'POST', { plate, capacity: cap, vehicle_type: type }).then(done).catch(e => setMsg(e.message));
+  return (<View style={s.card}><Text style={s.b}>New vehicle</Text>
+    <Text style={s.lbl}>1. Plate number</Text><Field autoCapitalize="characters" placeholder="e.g. NAB 1234" value={plate} onChangeText={setPlate} />
+    <Text style={s.lbl}>2. Type of vehicle</Text><Pills items={VT.map(x => [x, x])} value={type} onPick={pickType} />
+    <Text style={s.lbl}>3. How many passengers can it carry? (not counting the driver)</Text>
+    <Pills items={PRESETS[type].map(x => [x, String(x)])} value={+cap} onPick={x => setCap(String(x))} /><Field keyboardType="numeric" placeholder="or type a number (1-60)" value={cap} onChangeText={setCap} />
+    <View style={s.row}><Link t={prev ? 'Hide seat map' : 'Preview the seat map students will see'} onPress={() => setPrev(!prev)} /></View>
+    {prev && <SeatMap type={type} capacity={Math.max(0, Math.min(60, +cap || 0))} look={() => [null, C.ink]} onTap={() => {}} />}
+    {!!msg && <Text style={s.err}>{msg}</Text>}<Btn t="Save vehicle" off={!plate.trim()} onPress={add} /></View>);
 }
 function VehicleCard({ call, v, crew, routes, reload }) {
-  const [msg, setMsg] = useState(''), [edit, setEdit] = useState(false), [type, setType] = useState(v.vehicle_type), [cap, setCap] = useState(String(v.capacity)), [plate, setPlate] = useState(v.plate);
+  const [msg, setMsg] = useState(''), [open, setOpen] = useState(false), [type, setType] = useState(v.vehicle_type), [cap, setCap] = useState(String(v.capacity)), [plate, setPlate] = useState(v.plate);
   const run = (path, method, body) => call(path, method, body).then(() => { setMsg(''); reload(); return true; }).catch(e => { setMsg(e.message); return false; });
+  const who = id => { const c = crew.find(x => x.id === id); return c ? c.name : 'not assigned'; }, allowed = routes.filter(r => v.routes.includes(r.id));
   const pick = (role, k) => <Pills value={v[k]} onPick={id => run('/api/admin/vehicles/' + v.id, 'PUT', { driver_id: v.driver_id, conductor_id: v.conductor_id, [k]: id })}
     items={[[null, 'None'], ...crew.filter(c => c.role === role && c.active).map(c => [c.id, c.name])]} />;
-  return (<View style={s.card}><View style={s.rowBetween}><Text style={s.b}>{v.plate} · {v.vehicle_type} · {v.capacity} seats</Text><Link t={edit ? 'Close' : 'Edit'} onPress={() => setEdit(!edit)} /></View>
-    {edit && <View style={{ marginTop: 6 }}><Field autoCapitalize="characters" value={plate} onChangeText={setPlate} /><Pills items={VT.map(x => [x, x])} value={type} onPick={setType} />
+  return (<View style={s.card}><View style={s.rowBetween}><Text style={s.b}>{v.plate} · {v.vehicle_type} · {v.capacity} seats</Text><Link t={open ? 'Close' : 'Manage'} onPress={() => setOpen(!open)} /></View>
+    <Text style={s.mut}>Driver: {who(v.driver_id)} · Conductor: {who(v.conductor_id)}</Text>
+    <Text style={s.mut}>Can run: {allowed.length ? allowed.map(r => `${r.origin} → ${r.destination}`).join(', ') : 'no route yet (turn one on under Manage)'}</Text>
+    {open && <View style={{ marginTop: 8 }}>
+      <Text style={s.lbl}>Who drives it?</Text>{pick('driver', 'driver_id')}<Text style={s.lbl}>Who is the conductor?</Text>{pick('conductor', 'conductor_id')}
+      <Text style={s.lbl}>Which routes may this vehicle run? (tap to turn on or off)</Text>
+      <View style={s.pills}>{routes.map(r => { const on = v.routes.includes(r.id); return <TouchableOpacity key={r.id} style={[s.pill, on && s.pillOn]} onPress={() => run(`/api/admin/vehicles/${v.id}/routes/${r.id}`, 'PUT', { approved: !on })}><Text style={on ? s.pillTxtOn : s.pillTxt}>{r.origin} → {r.destination}</Text></TouchableOpacity>; })}</View>
+      <Text style={s.lbl}>Change plate, type or seats</Text><Field autoCapitalize="characters" value={plate} onChangeText={setPlate} /><Pills items={VT.map(x => [x, x])} value={type} onPick={setType} />
       <Pills items={PRESETS[type].map(x => [x, String(x)])} value={+cap} onPick={x => setCap(String(x))} /><Field keyboardType="numeric" value={cap} onChangeText={setCap} />
-      <SeatMap type={type} capacity={Math.max(0, Math.min(60, +cap || 0))} look={() => [null, C.ink]} onTap={() => {}} />
-      <Btn t="Save changes" onPress={() => run(`/api/admin/vehicles/${v.id}/details`, 'PUT', { plate, capacity: cap, vehicle_type: type }).then(ok => ok && setEdit(false))} /></View>}
-    <Text style={[s.lbl, { marginTop: 10 }]}>Driver</Text>{pick('driver', 'driver_id')}<Text style={s.lbl}>Conductor</Text>{pick('conductor', 'conductor_id')}
-    <Text style={s.lbl}>Approved routes (tap to add or remove)</Text>
-    <View style={s.pills}>{routes.map(r => { const on = v.routes.includes(r.id); return <TouchableOpacity key={r.id} style={[s.pill, on && s.pillOn]} onPress={() => run(`/api/admin/vehicles/${v.id}/routes/${r.id}`, 'PUT', { approved: !on })}><Text style={on ? s.pillTxtOn : s.pillTxt}>{r.origin} → {r.destination}</Text></TouchableOpacity>; })}</View>
-    <View style={s.row}><ConfirmLink label="Remove vehicle" onConfirm={() => run('/api/admin/vehicles/' + v.id, 'DELETE')} /></View>{!!msg && <Text style={s.err}>{msg}</Text>}</View>);
+      <Btn t="Save changes" onPress={() => run(`/api/admin/vehicles/${v.id}/details`, 'PUT', { plate, capacity: cap, vehicle_type: type })} />
+      <View style={s.row}><ConfirmLink label="Remove this vehicle" onConfirm={() => run('/api/admin/vehicles/' + v.id, 'DELETE')} /></View></View>}
+    {!!msg && <Text style={s.err}>{msg}</Text>}</View>);
 }
 
-function Accounts({ call }) { // discount applications, new crew (invitation), and deactivation. The admin never sees, sets or resets a password.
+function Accounts({ call }) { // 1) student discount requests  2) drivers and conductors. The admin never sees, sets or resets a password.
   const cfg = useContext(Cfg), [apps, loadApps] = useLoad(call, '/api/admin/discounts'), [users, load] = useLoad(call, '/api/admin/users'), [msg, setMsg] = useState('');
-  const [nc, setNc] = useState({ name: '', email: '', role: 'driver' }), [cm, setCm] = useState('');
+  const [nc, setNc] = useState({ name: '', email: '', role: 'driver' }), [cm, setCm] = useState(''), [adding, setAdding] = useState(false), [old, setOld] = useState(false);
+  const pending = (apps || []).filter(u => u.discount_status === 'pending'), reviewed = (apps || []).filter(u => u.discount_status !== 'pending');
+  const crew = (users || []).filter(u => ['driver', 'conductor'].includes(u.role)), students = (users || []).filter(u => u.role === 'student').length;
   const decide = (id, approved) => call('/api/admin/discounts/' + id, 'PUT', { approved }).then(() => { setMsg(''); loadApps(); load(); }).catch(e => setMsg(e.message));
-  const addCrew = () => call('/api/admin/crew', 'POST', nc).then(() => { setCm('Invitation sent. The person receives a one-time code by email and sets their own password. (Demo: the email is printed in the server console.)'); setNc({ name: '', email: '', role: nc.role }); load(); }).catch(e => setCm(e.message));
+  const addCrew = () => call('/api/admin/crew', 'POST', nc).then(() => { setCm('Invitation sent. The person gets a one-time code by email and sets their own password. (Demo: see the server console.)'); setNc({ name: '', email: '', role: nc.role }); load(); }).catch(e => setCm(e.message));
   const setActive = (u, active) => call(`/api/admin/users/${u.id}/active`, 'PUT', { active }).then(load).catch(e => setMsg(e.message));
-  return (<><Text style={s.h}>Student discount applications</Text>{!!msg && <Text style={s.err}>{msg}</Text>}{apps && !apps.length && <Text style={s.mut}>No applications yet.</Text>}
-    {(apps || []).map(u => <View key={u.id} style={s.card}><Text style={s.b}>{u.name} · {u.email}</Text><Text style={s.mut}>{u.school} · ID {u.student_id_no} · {u.discount_status === 'approved' ? `Approved (${cfg.student_discount}% off)` : u.discount_status}</Text>
-      <View style={s.row}>{u.discount_status !== 'approved' && <Link t="Approve" onPress={() => decide(u.id, true)} />}{u.discount_status !== 'rejected' && <Link danger t={u.discount_status === 'approved' ? 'Revoke' : 'Reject'} onPress={() => decide(u.id, false)} />}</View></View>)}
-    <Text style={[s.h, { marginTop: 16 }]}>Add a driver or conductor</Text><View style={s.card}>
-      <Field autoCapitalize="words" placeholder="Full name" value={nc.name} onChangeText={v => setNc({ ...nc, name: v })} /><Field placeholder="Email" value={nc.email} onChangeText={v => setNc({ ...nc, email: v })} />
+  const Req = ({ u }) => <View style={s.card}><Text style={s.b}>{u.name}</Text><Text style={s.mut}>{u.email} · {u.school} · ID {u.student_id_no} · {u.school_email ? 'School email' : 'Personal email'}</Text>
+    <View style={s.row}>{u.discount_status !== 'approved' && <Link t="Approve" onPress={() => decide(u.id, true)} />}{u.discount_status !== 'rejected' && <Link danger t={u.discount_status === 'approved' ? 'Remove discount' : 'Reject'} onPress={() => decide(u.id, false)} />}</View></View>;
+  return (<><Text style={s.h}>Student discount requests{pending.length ? ` (${pending.length} waiting)` : ''}</Text>
+    {!!msg && <Text style={s.err}>{msg}</Text>}
+    {apps && !pending.length && <Text style={[s.mut, { marginVertical: 8 }]}>No requests waiting.</Text>}{pending.map(u => <Req key={u.id} u={u} />)}
+    {reviewed.length > 0 && <View style={s.row}><Link t={old ? 'Hide reviewed requests' : `Show reviewed requests (${reviewed.length})`} onPress={() => setOld(!old)} /></View>}
+    {old && reviewed.map(u => <View key={u.id}><Text style={[s.mut, { marginTop: 10 }]}>{u.discount_status === 'approved' ? 'Approved' : 'Rejected'}</Text><Req u={u} /></View>)}
+    <View style={[s.rowBetween, { marginTop: 20 }]}><Text style={s.h}>Drivers and conductors</Text><Link t={adding ? 'Close' : '+ Add person'} onPress={() => setAdding(!adding)} /></View>
+    {adding && <View style={s.card}><Field autoCapitalize="words" placeholder="Full name" value={nc.name} onChangeText={v => setNc({ ...nc, name: v })} /><Field placeholder="Email" value={nc.email} onChangeText={v => setNc({ ...nc, email: v })} />
       <Pills items={[['driver', 'Driver'], ['conductor', 'Conductor']]} value={nc.role} onPick={r => setNc({ ...nc, role: r })} />
-      <Text style={s.mut}>No password is entered here. Only accounts created by the admin can be drivers or conductors.</Text>{!!cm && <Text style={s.mut}>{cm}</Text>}<Btn t="Send invitation" off={!nc.name || !nc.email} onPress={addCrew} /></View>
-    <Text style={[s.h, { marginTop: 16 }]}>All accounts</Text>
-    {(users || []).map(u => <View key={u.id} style={s.card}><Text style={s.b}>{u.name} · {u.role}{u.active ? '' : ' · deactivated'}</Text><Text style={s.mut}>{u.email}</Text>
-      {['driver', 'conductor'].includes(u.role) && <View style={s.row}>{u.active ? <ConfirmLink label="Deactivate" onConfirm={() => setActive(u, false)} /> : <Link t="Reactivate" onPress={() => setActive(u, true)} />}</View>}</View>)}
-    <Text style={s.mut}>Passwords: people reset their own from the login screen ("Forgot password?"). Deactivated crew cannot log in, but their trip history is kept.</Text></>);
+      {!!cm && <Text style={s.mut}>{cm}</Text>}<Btn t="Send invitation" off={!nc.name || !nc.email} onPress={addCrew} /></View>}
+    {!crew.length && <Text style={s.mut}>No drivers or conductors yet.</Text>}
+    {crew.map(u => <View key={u.id} style={s.card}><View style={s.rowBetween}><View style={{ flex: 1 }}><Text style={s.b}>{u.name} · {u.role}{u.active ? '' : ' · deactivated'}</Text><Text style={s.mut}>{u.email}</Text></View>
+      {u.active ? <ConfirmLink label="Deactivate" onConfirm={() => setActive(u, false)} /> : <Link t="Reactivate" onPress={() => setActive(u, true)} />}</View></View>)}
+    <Text style={[s.mut, { marginTop: 12 }]}>{students} students registered.</Text></>);
 }
 
 // ================= LOGIN =================
 function Auth({ onLogin }) { // login, register, forgot password (code by email) and "I have a code" (new drivers/conductors)
-  const [mode, setMode] = useState('login'), [f, setF] = useState({ name: '', email: '', pass: '', code: '' }), [err, setErr] = useState(''), [info, setInfo] = useState(''), [server, setServer] = useState(API), [showConn, setShowConn] = useState(false);
+  const [mode, setMode] = useState('login'), [f, setF] = useState({ name: '', email: '', pass: '', code: '' }), [err, setErr] = useState(''), [info, setInfo] = useState('');
   const post = (path, body) => fetch(API + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(async r => { const d = await r.json(); if (!r.ok) throw new Error(d.error); return d; });
   const go = m => { setMode(m); setErr(''); setInfo(''); };
   const submit = () => {
-    const done = p => p.catch(e => setErr(/fetch|Network request|Connect/i.test(e.message) ? 'Cannot reach the server at ' + API + '. Check the server address below.' : e.message));
-    if (mode === 'forgot') return done(post('/api/forgot', { email: f.email }).then(() => { setMode('reset'); setErr(''); setInfo('If that email is registered, a code was sent. (Demo: the email is printed in the server console.)'); }));
+    const done = p => p.catch(e => setErr(/fetch|Network request|Connect/i.test(e.message) ? 'Cannot reach the server. Check your internet connection and try again.' : e.message));
+    if (mode === 'forgot') return done(post('/api/forgot', { email: f.email }).then(() => { setMode('reset'); setErr(''); setInfo('If that email is registered, a code was sent.'); }));
     if (mode === 'reset') return done(post('/api/reset', { email: f.email, code: f.code, pass: f.pass }).then(() => { setMode('login'); setErr(''); setInfo('Password saved. You can log in now.'); setF({ ...f, pass: '', code: '' }); }));
     return done(post(mode === 'register' ? '/api/register' : '/api/login', f).then(onLogin));
   };
   const label = { login: 'Log in', register: 'Register', forgot: 'Send me a code', reset: 'Save new password' }[mode];
   return (<SafeAreaView style={s.page}><View style={[s.frame, { padding: 24, justifyContent: 'center' }]}>
     <Text style={s.title}>Student PUV Reservation</Text>
-    <Text style={s.mut}>{mode === 'register' ? 'Create your student account' : mode === 'forgot' ? 'Enter your email and we will send a one-time code.' : mode === 'reset' ? 'Enter the code from your email and choose a new password. New drivers and conductors use this to set their first password.' : 'Demo accounts (password 1234): student@, newstudent@, driver@, conductor@, admin@mdc.edu.ph'}</Text>
     {mode === 'register' && <Field autoCapitalize="words" placeholder="Full name" value={f.name} onChangeText={v => setF({ ...f, name: v })} />}
     <Field placeholder="Email" value={f.email} onChangeText={v => setF({ ...f, email: v })} />
+    {mode === 'register' && <Text style={s.mut}>A school email is recommended for faster discount approval.</Text>}
     {mode === 'reset' && <Field autoCapitalize="characters" placeholder="Code (XXXX-XXXX-XXXX)" value={f.code} onChangeText={v => setF({ ...f, code: v })} />}
     {mode !== 'forgot' && <Field placeholder={mode === 'reset' ? 'New password' : 'Password'} secureTextEntry value={f.pass} onChangeText={v => setF({ ...f, pass: v })} />}
     {!!info && <Text style={s.ok}>{info}</Text>}{!!err && <Text style={s.err}>{err}</Text>}<Btn t={label} onPress={submit} />
-    <View style={[s.row, { marginTop: 14 }]}>{mode === 'login' ? <><Link t="New student? Register" onPress={() => go('register')} /><Link t="Forgot password?" onPress={() => go('forgot')} /><Link t="I have a code" onPress={() => go('reset')} /></> : <Link t="Back to log in" onPress={() => go('login')} />}
-      <Link t="Server address" onPress={() => setShowConn(!showConn)} /></View>
-    {showConn && <Field value={server} onChangeText={v => { setServer(v); API = v.trim().replace(/\/+$/, '') || API; }} />}
+    <View style={[s.row, { marginTop: 14 }]}>{mode === 'login' ? <><Link t="New student? Register" onPress={() => go('register')} /><Link t="Forgot password?" onPress={() => go('forgot')} /></>
+      : <>{mode === 'forgot' && <Link t="I already have a code" onPress={() => go('reset')} />}<Link t="Back to log in" onPress={() => go('login')} /></>}</View>
   </View></SafeAreaView>);
 }
 

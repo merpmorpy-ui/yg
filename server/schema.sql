@@ -35,11 +35,11 @@ CREATE TABLE vehicle_routes (vehicle_id INT NOT NULL, route_id INT NOT NULL, PRI
 -- cancel_reason is 'user' (student cancelled) or 'expired' (not paid within 10 minutes). Both free the seat.
 -- "active" is NULL once cancelled, so the UNIQUE key blocks double booking at the database level (Process 3.0).
 CREATE TABLE reservations (id INT AUTO_INCREMENT PRIMARY KEY, trip_id INT NOT NULL, user_id INT NULL, seat_no INT NOT NULL,
-  fare DECIMAL(6,2) NOT NULL, status ENUM('Reserved','Paid','Boarded','Alighted','NoShow','Cancelled') NOT NULL DEFAULT 'Reserved', source ENUM('app','walkin') NOT NULL DEFAULT 'app', pickup_lat DOUBLE NULL, pickup_lng DOUBLE NULL, pickup_km DOUBLE NULL, cancel_reason VARCHAR(10) NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  fare DECIMAL(6,2) NOT NULL, status ENUM('Reserved','Paid','Boarded','Alighted','NoShow','Cancelled') NOT NULL DEFAULT 'Reserved', source ENUM('app','walkin') NOT NULL DEFAULT 'app', pickup_lat DOUBLE NULL, pickup_lng DOUBLE NULL, pickup_km DOUBLE NULL, cancel_reason VARCHAR(10) NULL, disc_rate DECIMAL(3,2) NOT NULL DEFAULT 0, board_km DOUBLE NULL, drop_km DOUBLE NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   active TINYINT AS (IF(status IN ('Reserved','Paid','Boarded'),1,NULL)) STORED, UNIQUE KEY one_seat (trip_id, seat_no, active),
   FOREIGN KEY (trip_id) REFERENCES trips(id), FOREIGN KEY (user_id) REFERENCES users(id));
 CREATE TABLE payments (id INT AUTO_INCREMENT PRIMARY KEY, reservation_id INT NOT NULL UNIQUE, amount DECIMAL(6,2), method VARCHAR(20),
-  reference VARCHAR(60), status VARCHAR(20), created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY (reservation_id) REFERENCES reservations(id)); -- Sprint 3: sandbox payments
+  reference VARCHAR(60), status VARCHAR(20), refund DECIMAL(6,2) NOT NULL DEFAULT 0, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY (reservation_id) REFERENCES reservations(id)); -- Sprint 3: sandbox payments
 CREATE TABLE location_logs (id BIGINT AUTO_INCREMENT PRIMARY KEY, trip_id INT NOT NULL, lat DOUBLE NOT NULL, lng DOUBLE NOT NULL,
   recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY (trip_id) REFERENCES trips(id));
 -- Fare rules edited in Admin > Settings (the server inserts the default values on first start): student_discount %, senior_discount %,
