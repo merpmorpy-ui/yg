@@ -45,3 +45,5 @@ CREATE TABLE location_logs (id BIGINT AUTO_INCREMENT PRIMARY KEY, trip_id INT NO
 -- Fare rules edited in Admin > Settings (the server inserts the default values on first start): student_discount %, senior_discount %,
 -- min_fare (pesos, covers the first base_km kilometres), per_km (pesos for each further full km), rounding (ceil | nearest | none).
 CREATE TABLE settings (k VARCHAR(40) PRIMARY KEY, v VARCHAR(40) NOT NULL);
+-- Security log (OWASP A09): login results, lockouts, password resets, blocked requests and every change made by the admin. Kept for 90 days.
+CREATE TABLE audit_log (id BIGINT AUTO_INCREMENT PRIMARY KEY, at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, user_id INT NULL, event VARCHAR(40) NOT NULL, ip VARCHAR(45), detail VARCHAR(200), KEY by_time (at));
