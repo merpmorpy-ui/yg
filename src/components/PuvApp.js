@@ -433,7 +433,7 @@ function Admin({ call, user, onLogout }) {
 function Overview({ call }) { // today at a glance; the longer lists are one tap away
   const [d] = useLoad(call, '/api/admin/overview'), [rep] = useLoad(call, '/api/admin/report'), [bk] = useLoad(call, '/api/admin/reservations'), [more, setMore] = useState(false);
   if (!d) return <Text style={s.mut}>Loading…</Text>;
-  const stats = [['Booked today', d.today_booked], ['On board now', d.boarded], ['Waiting to pay', d.unpaid], ['Money collected', peso(d.revenue)]];
+  const stats = [['Reserved online today', d.online_today], ['Walk-ins today', d.walkins_today], ['Boarded today', d.boarded_today], ['On board now', d.boarded], ['Waiting to pay', d.unpaid], ['Money collected', peso(d.revenue)]];
   return (<><View style={s.pills}>{stats.map(([l, n]) => <View key={l} style={s.stat}><Text style={s.statNum}>{n}</Text><Text style={s.mut}>{l}</Text></View>)}</View>
     {d.refunds > 0 && <Text style={s.mut}>{peso(d.refunds)} to return to students after shorter rides.</Text>}
     <Text style={[s.h, { marginTop: 12 }]}>Next departures</Text>{!d.upcoming.length && <Text style={s.mut}>No departures scheduled.</Text>}

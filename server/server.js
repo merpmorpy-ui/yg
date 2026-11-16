@@ -127,7 +127,7 @@ async function ensureSchema() { // adds what this version needs to an existing d
   if (!(await has('users', 'active'))) await q(`ALTER TABLE users ADD COLUMN active TINYINT NOT NULL DEFAULT 1`);
   await q(`CREATE TABLE IF NOT EXISTS password_resets (id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL, token_hash CHAR(64) NOT NULL, expires_at DATETIME NOT NULL, used TINYINT NOT NULL DEFAULT 0, FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)`);
   await q(`CREATE TABLE IF NOT EXISTS audit_log (id BIGINT AUTO_INCREMENT PRIMARY KEY, at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, user_id INT NULL, event VARCHAR(40) NOT NULL, ip VARCHAR(45), detail VARCHAR(200), KEY by_time (at))`); // A09: security events
-  for (const [tb, col, def] of [['reservations', 'disc_rate', 'DECIMAL(3,2) NOT NULL DEFAULT 0'], ['reservations', 'board_km', 'DOUBLE NULL'], ['reservations', 'drop_km', 'DOUBLE NULL'], ['payments', 'refund', 'DECIMAL(6,2) NOT NULL DEFAULT 0']])
+  for (const [tb, col, def] of [['reservations', 'disc_rate', 'DECIMAL(3,2) NOT NULL DEFAULT 0'], ['reservations', 'board_km', 'DOUBLE NULL'], ['reservations', 'cancelled_at', 'TIMESTAMP NULL'], ['reservations', 'drop_km', 'DOUBLE NULL'], ['payments', 'refund', 'DECIMAL(6,2) NOT NULL DEFAULT 0']])
     if (!(await has(tb, col))) await q(`ALTER TABLE ${tb} ADD COLUMN ${col} ${def}`); // distance-based fares: where the passenger boarded / got off, their discount rate, and any prepaid amount to give back
   for (const [k, v] of Object.entries(SET_DEFAULT)) await q('INSERT IGNORE INTO settings(k,v) VALUES(?,?)', [k, String(v)]);
   for (const r of await q('SELECT k, v FROM settings')) if (r.k in SET_DEFAULT) SET[r.k] = typeof SET_DEFAULT[r.k] === 'number' ? +r.v : r.v;
@@ -137,7 +137,7 @@ async function expireUnpaid() { // frees every seat reserved but not paid within
   const rows = await q(`SELECT id, trip_id FROM reservations WHERE status='Reserved' AND created_at <= NOW() - INTERVAL ? SECOND`, [HOLD_SEC]);
   if (!rows.length) return;
   const ids = rows.map(r => r.id);
-  await q(`UPDATE reservations SET status='Cancelled', cancel_reason='expired' WHERE id IN (?) AND status='Reserved'`, [ids]);
+  await q(`UPDATE reservations SET status='Cancelled', cancel_reason='expired', cancelled_at=NOW() WHERE id IN (?) AND status='Reserved'`, [ids]);
   await q(`UPDATE payments SET status='Expired' WHERE reservation_id IN (?) AND status='Pending'`, [ids]);
   [...new Set(rows.map(r => r.trip_id))].forEach(t => io.to('trip:' + t).emit('seats', { tripId: t }));
 }
@@ -325,7 +325,7 @@ app.get('/api/reservations', auth('student'), wrap(async (req, res) => { await e
 app.delete('/api/reservations/:id', auth('student'), wrap(async (req, res) => {
   const [r] = await q(`SELECT trip_id FROM reservations WHERE id=? AND user_id=? AND status='Reserved'`, [req.params.id, req.user.id]);
   if (!r) return res.status(404).json({ error: 'Reservation not found.' });
-  await q(`UPDATE reservations SET status='Cancelled', cancel_reason='user' WHERE id=?`, [req.params.id]);
+  await q(`UPDATE reservations SET status='Cancelled', cancel_reason='user', cancelled_at=NOW() WHERE id=?`, [req.params.id]);
   io.to('trip:' + r.trip_id).emit('seats', { tripId: r.trip_id }); res.json({ ok: true });
 }));
 
@@ -389,7 +389,7 @@ async function processGps(tripId, lat, lng, t) {
     for (const p of await q(`SELECT x.id, x.seat_no, x.pickup_km, COALESCE(u.name,'Passenger') AS name FROM reservations x LEFT JOIN users u ON u.id=x.user_id WHERE x.trip_id=? AND x.pickup_km IS NOT NULL AND x.status IN ('Reserved','Paid')`, [tripId])) {
       const gap = p.pickup_km - busKm;
       if (gap < -1) {
-        await q(`UPDATE reservations SET status='NoShow' WHERE id=? AND status IN ('Reserved','Paid')`, [p.id]);
+        await q(`UPDATE reservations SET status='NoShow', cancel_reason='noshow', cancelled_at=NOW() WHERE id=? AND status IN ('Reserved','Paid')`, [p.id]);
         await q(`UPDATE payments SET status='Refund due' WHERE reservation_id=? AND status='Paid'`, [p.id]); // refund rule still to be defined for the thesis
         io.to('crew:' + tripId).emit('pickupMissed', { seat: p.seat_no, name: p.name }); io.to('trip:' + tripId).emit('seats', { tripId });
       } else if (gap >= -0.05 && gap <= 0.5 && !seen[p.id + 'c']) { seen[p.id + 'c'] = seen[p.id + 'n'] = 1; io.to('crew:' + tripId).emit('pickupNear', { seat: p.seat_no, name: p.name, gapKm: +gap.toFixed(1), stage: 'arriving' }); }
@@ -527,7 +527,10 @@ const admin = auth('admin');
 app.get('/api/admin/overview', admin, wrap(async (_, res) => { // data for the admin dashboard cards, revenue chart, utilization, upcoming departures
   const [c] = await q(`SELECT
     (SELECT COUNT(*) FROM reservations WHERE DATE(created_at)=CURDATE() AND status NOT IN ('Cancelled','NoShow')) AS today_booked,
-    (SELECT COUNT(*) FROM reservations WHERE status='Boarded') AS boarded,
+    (SELECT COUNT(*) FROM reservations x JOIN trips t ON t.id=x.trip_id WHERE t.trip_date=CURDATE() AND x.source='app' AND x.status NOT IN ('Cancelled','NoShow')) AS online_today,
+    (SELECT COUNT(*) FROM reservations x JOIN trips t ON t.id=x.trip_id WHERE t.trip_date=CURDATE() AND x.source='walkin') AS walkins_today,
+    (SELECT COUNT(*) FROM reservations x JOIN trips t ON t.id=x.trip_id WHERE t.trip_date=CURDATE() AND x.status IN ('Boarded','Alighted')) AS boarded_today,
+    (SELECT COUNT(*) FROM reservations x JOIN trips t ON t.id=x.trip_id WHERE t.trip_date=CURDATE() AND x.status='Boarded') AS boarded,
     (SELECT COUNT(*) FROM reservations WHERE status='Reserved') AS unpaid,
     (SELECT COALESCE(SUM(amount),0) FROM payments WHERE status='Paid') AS revenue,
     (SELECT COALESCE(SUM(refund),0) FROM payments) AS refunds,
