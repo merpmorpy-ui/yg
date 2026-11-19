@@ -89,6 +89,13 @@ function seatInfo(type, cap, n) { // plain words for "where is my seat?"
   for (const row of buildRows(type, cap).rows) for (const c of row) if (c && c !== 'gap' && c !== 'driver' && c.n === n) return type === 'Jeepney' ? `${nth(c.row)} from the front, ${c.side} bench` : `${nth(c.row)} row from the front, ${c.side} side${c.pos === 'next to the driver' ? ', next to the driver' : ', ' + c.pos}`;
   return '';
 }
+// Groups the one-way routes into back-and-forth pairs ("A ⇄ B") so the admin sees one entry per pair. fwd = routes A to B, back = routes B to A, ids = all of them.
+function routePairs(routes) {
+  const map = new Map();
+  (routes || []).forEach(r => { const key = r.vehicle_type + '|' + [r.origin, r.destination].sort().join('|'); if (!map.has(key)) map.set(key, { key, a: r.origin, b: r.destination, type: r.vehicle_type, fwd: [], back: [], ids: [] }); const g = map.get(key); (r.origin === g.a ? g.fwd : g.back).push(r); g.ids.push(r.id); });
+  return [...map.values()];
+}
+
 // Draws the seat map of a vehicle. Used for booking (students), boarding (crew) and the admin preview.
 function SeatMap({ type, capacity, look, onTap }) { // look(n) returns [seatStyle, textColor]
   const { rows, back } = buildRows(type, capacity);
@@ -158,7 +165,7 @@ function Explore({ call, pick }) { // 1) where to  2) choose the vehicle  3) dep
   const veh = vehs.find(x => x.vehicle_id === vehId) || vehs.find(x => list.some(y => y.vehicle_id === x.vehicle_id && y.status !== 'Ended')) || vehs[0];
   const mine = veh ? list.filter(x => x.vehicle_id === veh.vehicle_id) : [], t = mine.find(x => x.id === slotId) || mine.find(x => x.status !== 'Ended'), left = t ? t.capacity - t.taken : 0, busList = Object.values(buses);
   return (<><Text style={s.h}>Where are you going?</Text>
-    <Pills items={routes.map(x => [x.id, `${x.origin} → ${x.destination}`])} value={r.id} onPick={id => { setSelId(id); setVehId(null); setSlotId(null); }} />
+    <Pills items={routes.map(x => [x.id, `${x.origin} → ${x.destination} · ${x.vehicle_type}`])} value={r.id} onPick={id => { setSelId(id); setVehId(null); setSlotId(null); }} />
     <View style={s.card}><Text style={s.b}>Choose your vehicle</Text>
       {!vehs.length && <Text style={s.mut}>No vehicle is scheduled on this route today.</Text>}
       <Pills items={vehs.map(x => [x.vehicle_id, `${x.plate} · ${x.vehicle_type}`])} value={veh ? veh.vehicle_id : null} onPick={id => { setVehId(id); setSlotId(null); }} />
@@ -470,7 +477,7 @@ function RoundTrips({ call, done }) {
   const plan = () => call('/api/admin/roundtrips', 'POST', { vehicleId: veh, routeId: rt, first, count, turnaround: wait }).then(r => { setMsg(`Added ${r.added} departures (outbound and return: ${r.returnRoute}).`); done(); }).catch(e => setMsg(e.message));
   return (<View style={s.card}><Text style={s.b}>Round trips for a vehicle</Text>
     <Text style={s.lbl}>Vehicle</Text><Pills items={(vs || []).map(v => [v.id, v.plate])} value={veh} onPick={setVeh} />
-    <Text style={s.lbl}>Route (the return route is added automatically)</Text><Pills items={(routes || []).map(r => [r.id, `${r.origin} → ${r.destination}`])} value={rt} onPick={setRt} />
+    <Text style={s.lbl}>Route (the return route is added automatically)</Text><Pills items={(routes || []).map(r => [r.id, `${r.origin} → ${r.destination} · ${r.vehicle_type}`])} value={rt} onPick={setRt} />
     <Text style={s.lbl}>First departure (24-hour, e.g. 07:30)</Text><Field value={first} onChangeText={setFirst} placeholder="07:30" /><View style={s.row}><Link t="In 2 minutes" onPress={soon} /></View>
     <Text style={s.lbl}>Round trips</Text><Pills items={[[1, '1'], [2, '2'], [3, '3'], [5, '5']]} value={count} onPick={setCount} />
     <Text style={s.lbl}>Wait at each end (minutes)</Text><Pills items={[[2, '2'], [5, '5'], [10, '10']]} value={wait} onPick={setWait} />
@@ -484,7 +491,7 @@ function Routes({ call }) { // routes first: one short card per route; the fare 
     {adding && <AddRoute call={call} done={() => { setAdding(false); loadR(); }} />}
     {rounds && <RoundTrips call={call} done={loadR} />}
     {routes && !routes.length && <Text style={s.mut}>No routes yet. Tap "+ Add route".</Text>}
-    {(routes || []).map(r => <RouteRow key={r.id + '-' + r.fare} call={call} r={r} reload={loadR} />)}
+    {routePairs(routes).map(g => <RouteRow key={g.key} call={call} g={g} reload={loadR} />)}
     <FareRules call={call} reload={loadR} /></>);
 }
 // Admin: shows and edits how fares are worked out (minimum fare, price per km, discounts, rounding).
@@ -510,7 +517,7 @@ function AddRoute({ call, done }) { // a route = a start, an end and a vehicle t
     <Text style={s.lbl}>2. Where does it end?</Text><Pills items={items} value={d} onPick={setD} />
     <Text style={s.lbl}>3. What vehicle runs it?</Text><Pills items={VT.map(x => [x, x])} value={type} onPick={setType} />
     {o && d && o !== d && <Text style={s.b}>{nm(o)} → {nm(d)} · {type}</Text>}{o && o === d && <Text style={s.err}>The start and the end must be different places.</Text>}
-    {!!msg && <Text style={s.err}>{msg}</Text>}<Btn t="Save route" off={!o || !d || o === d} onPress={add} />
+    <Text style={s.mut}>The way back is added automatically.</Text>{!!msg && <Text style={s.err}>{msg}</Text>}<Btn t="Save route" off={!o || !d || o === d} onPress={add} />
     <View style={s.row}><Link t={open ? 'Close' : 'Place not in the list? Add it'} onPress={() => setOpen(!open)} /></View>
     {open && <NewTerminal call={call} done={() => { setOpen(false); loadT(); }} />}</View>);
 }
@@ -524,15 +531,18 @@ function NewTerminal({ call, done }) { // search a place by name, pick the resul
     {res.map((x, i) => <TouchableOpacity key={i} onPress={() => { setPt(x); setName(x.name.split(',')[0]); }}><Text style={[s.mut, pt === x && { color: C.accent, fontWeight: '700' }]}>• {x.name}</Text></TouchableOpacity>)}
     {pt && <><Field placeholder="Terminal name" value={name} onChangeText={setName} /><Btn t="Save terminal" off={!name.trim()} onPress={save} /></>}{!!msg && <Text style={s.err}>{msg}</Text>}</View>);
 }
-// One route card: fares, add a daily departure time, delete.
-function RouteRow({ call, r, reload }) {
-  const [open, setOpen] = useState(false), [time, setTime] = useState('07:00'), [msg, setMsg] = useState('');
-  const run = (path, method, body, ok) => call(path, method, body).then(() => { setMsg(ok); reload(); }).catch(e => setMsg(e.message));
-  return (<View style={s.card}><View style={s.rowBetween}><View style={{ flex: 1 }}><Text style={s.b}>{r.origin} → {r.destination}</Text>
-      <Text style={s.mut}>{r.vehicle_type} · {r.km} km · full fare {peso(r.fare)} (student {peso(r.student_fare)})</Text></View><Link t={open ? 'Close' : 'Manage'} onPress={() => setOpen(!open)} /></View>
+// One card per back-and-forth route pair (A ⇄ B): fares, add a daily departure in either direction, delete both directions.
+function RouteRow({ call, g, reload }) { // one card per back-and-forth pair: both directions share the same places, distance and fares
+  const r = g.fwd[0] || g.back[0], dirs = [g.fwd[0], g.back[0]].filter(Boolean);
+  const [open, setOpen] = useState(false), [time, setTime] = useState('07:00'), [dir, setDir] = useState(null), [msg, setMsg] = useState('');
+  const chosen = dir || dirs[0].id;
+  const addTrip = () => call('/api/admin/trips', 'POST', { routeId: chosen, time }).then(() => { setMsg('Departure added.'); reload(); }).catch(e => setMsg(e.message));
+  const del = async () => { for (const id of g.ids) await call('/api/admin/routes/' + id, 'DELETE').catch(e => setMsg(e.message)); setMsg('Route removed.'); reload(); }; // deletes (or retires) both directions
+  return (<View style={s.card}><View style={s.rowBetween}><View style={{ flex: 1 }}><Text style={s.b}>{g.a} ⇄ {g.b}</Text>
+      <Text style={s.mut}>{g.type} · {r.km} km · full fare {peso(r.fare)} (student {peso(r.student_fare)}) · both directions</Text></View><Link t={open ? 'Close' : 'Manage'} onPress={() => setOpen(!open)} /></View>
     {open && <View style={{ marginTop: 8 }}><Text style={s.lbl}>Add a daily departure (24-hour, e.g. 07:30)</Text>
-      <Field value={time} onChangeText={setTime} /><Btn t={`Add the ${time} departure`} onPress={() => run('/api/admin/trips', 'POST', { routeId: r.id, time }, 'Departure added.')} />
-      <View style={s.row}><ConfirmLink label="Delete this route" onConfirm={() => run('/api/admin/routes/' + r.id, 'DELETE', undefined, 'Route removed.')} /></View></View>}
+      <Pills items={dirs.map(x => [x.id, `${x.origin} → ${x.destination}`])} value={chosen} onPick={setDir} /><Field value={time} onChangeText={setTime} />
+      <Btn t={`Add the ${time} departure`} onPress={addTrip} /><View style={s.row}><ConfirmLink label="Delete this route (both directions)" onConfirm={del} /></View></View>}
     {!!msg && <Text style={s.mut}>{msg}</Text>}</View>);
 }
 
@@ -562,16 +572,17 @@ function AddVehicle({ call, done }) {
 function VehicleCard({ call, v, crew, routes, reload }) {
   const [msg, setMsg] = useState(''), [open, setOpen] = useState(false), [type, setType] = useState(v.vehicle_type), [cap, setCap] = useState(String(v.capacity)), [plate, setPlate] = useState(v.plate);
   const run = (path, method, body) => call(path, method, body).then(() => { setMsg(''); reload(); return true; }).catch(e => { setMsg(e.message); return false; });
-  const who = id => { const c = crew.find(x => x.id === id); return c ? c.name : 'not assigned'; }, allowed = routes.filter(r => v.routes.includes(r.id));
+  const who = id => { const c = crew.find(x => x.id === id); return c ? c.name : 'not assigned'; }, pairs = routePairs(routes), allowed = pairs.filter(g => g.ids.some(id => v.routes.includes(id)));
+  const toggle = async g => { const on = g.ids.every(id => v.routes.includes(id)); for (const id of g.ids) await call(`/api/admin/vehicles/${v.id}/routes/${id}`, 'PUT', { approved: !on }).catch(e => setMsg(e.message)); reload(); }; // turns BOTH directions on or off
   const pick = (role, k) => <Pills value={v[k]} onPick={id => run('/api/admin/vehicles/' + v.id, 'PUT', { driver_id: v.driver_id, conductor_id: v.conductor_id, [k]: id })}
     items={[[null, 'None'], ...crew.filter(c => c.role === role && c.active).map(c => [c.id, c.name])]} />;
   return (<View style={s.card}><View style={s.rowBetween}><Text style={s.b}>{v.plate} · {v.vehicle_type} · {v.capacity} seats</Text><Link t={open ? 'Close' : 'Manage'} onPress={() => setOpen(!open)} /></View>
     <Text style={s.mut}>Driver: {who(v.driver_id)} · Conductor: {who(v.conductor_id)}</Text>
-    <Text style={s.mut}>Can run: {allowed.length ? allowed.map(r => `${r.origin} → ${r.destination}`).join(', ') : 'no route yet (turn one on under Manage)'}</Text>
+    <Text style={s.mut}>Can run: {allowed.length ? allowed.map(g => `${g.a} ⇄ ${g.b}`).join(', ') : 'no route yet (turn one on under Manage)'}</Text>
     {open && <View style={{ marginTop: 8 }}>
       <Text style={s.lbl}>Who drives it?</Text>{pick('driver', 'driver_id')}<Text style={s.lbl}>Who is the conductor?</Text>{pick('conductor', 'conductor_id')}
-      <Text style={s.lbl}>Which routes may this vehicle run? (tap to turn on or off)</Text>
-      <View style={s.pills}>{routes.map(r => { const on = v.routes.includes(r.id); return <TouchableOpacity key={r.id} style={[s.pill, on && s.pillOn]} onPress={() => run(`/api/admin/vehicles/${v.id}/routes/${r.id}`, 'PUT', { approved: !on })}><Text style={on ? s.pillTxtOn : s.pillTxt}>{r.origin} → {r.destination}</Text></TouchableOpacity>; })}</View>
+      <Text style={s.lbl}>Which routes may this vehicle run? (both directions turn on or off together)</Text>
+      <View style={s.pills}>{pairs.map(g => { const on = g.ids.every(id => v.routes.includes(id)); return <TouchableOpacity key={g.key} style={[s.pill, on && s.pillOn]} onPress={() => toggle(g)}><Text style={on ? s.pillTxtOn : s.pillTxt}>{g.a} ⇄ {g.b} · {g.type}</Text></TouchableOpacity>; })}</View>
       <Text style={s.lbl}>Change plate, type or seats</Text><Field autoCapitalize="characters" value={plate} onChangeText={setPlate} /><Pills items={VT.map(x => [x, x])} value={type} onPick={setType} />
       <Pills items={PRESETS[type].map(x => [x, String(x)])} value={+cap} onPick={x => setCap(String(x))} /><Field keyboardType="numeric" value={cap} onChangeText={setCap} />
       <Btn t="Save changes" onPress={() => run(`/api/admin/vehicles/${v.id}/details`, 'PUT', { plate, capacity: cap, vehicle_type: type })} />

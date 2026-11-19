@@ -768,16 +768,18 @@ app.post('/api/admin/terminals', admin, wrap(async (req, res) => {
   try { await q('INSERT INTO terminals(name,lat,lng) VALUES(?,?,?)', [name, lat, lng]); } catch (e) { if (e.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: 'A terminal with that name already exists.' }); throw e; }
   res.json({ ok: true });
 }));
-// POST /api/admin/routes: Admin: creates a route from two terminals and a vehicle type; the road path is looked up and cached.
-app.post('/api/admin/routes', admin, wrap(async (req, res) => { // a route = origin terminal + destination terminal + vehicle type (coordinates come from the terminals; the fare is computed from the distance, see Settings)
+// POST /api/admin/routes: Admin: creates a route from two terminals and a vehicle type. BOTH directions (A to B and B to A) are created together; the road paths are looked up and cached.
+app.post('/api/admin/routes', admin, wrap(async (req, res) => { // a route = origin terminal + destination terminal + vehicle type. BOTH directions are created together (A to B and B to A); coordinates come from the terminals and the fare is computed from the distance (see Settings)
   const [o] = await q('SELECT * FROM terminals WHERE id=?', [req.body.originId]), [d] = await q('SELECT * FROM terminals WHERE id=?', [req.body.destinationId]);
   if (!o || !d) return res.status(400).json({ error: 'Pick an origin and a destination.' });
   if (o.id === d.id) return res.status(400).json({ error: 'Origin and destination must be different.' });
   const type = ['Jeepney', 'UV Express', 'Bus'].includes(req.body.vehicle_type) ? req.body.vehicle_type : 'Jeepney';
-  if ((await q('SELECT id FROM routes WHERE origin=? AND destination=? AND vehicle_type=? AND active=1', [o.name, d.name, type])).length) return res.status(409).json({ error: 'That route already exists.' });
-  const r = await q('INSERT INTO routes(origin,destination,vehicle_type,fare,origin_lat,origin_lng,dest_lat,dest_lng) VALUES(?,?,?,?,?,?,?,?)', [o.name, d.name, type, 0, o.lat, o.lng, d.lat, d.lng]); // fare column is legacy (always 0): fares are computed from the distance
-  warmRoads().catch(() => {}); // fetch and cache the road path for the new route (one free OSRM request)
-  res.json({ ok: true, id: r.insertId });
+  const find = (a, b) => q('SELECT id FROM routes WHERE origin=? AND destination=? AND vehicle_type=? AND active=1', [a, b, type]);
+  if ((await find(o.name, d.name)).length && (await find(d.name, o.name)).length) return res.status(409).json({ error: 'That route already exists (both directions).' });
+  const ids = [];
+  for (const [a, b] of [[o, d], [d, o]]) if (!(await find(a.name, b.name)).length) ids.push((await q('INSERT INTO routes(origin,destination,vehicle_type,fare,origin_lat,origin_lng,dest_lat,dest_lng) VALUES(?,?,?,?,?,?,?,?)', [a.name, b.name, type, 0, a.lat, a.lng, b.lat, b.lng])).insertId); // fare column is legacy (always 0)
+  warmRoads().catch(() => {}); // fetch and cache the road paths of the new routes (free OSRM requests)
+  res.json({ ok: true, ids });
 }));
 
 // ---- AUTOMATIC SIMULATION (demo). When a scheduled departure time arrives, the vehicle runs its route by itself with its assigned driver, at a random 30-50 km/h (sped up by a multiplier),
@@ -872,14 +874,19 @@ app.put('/api/admin/simulation', admin, wrap(async (req, res) => {
   if (b.walkMin !== undefined && b.walkMax !== undefined) { simCfg.walkMin = num(b.walkMin, 0, 30, 5); simCfg.walkMax = Math.max(simCfg.walkMin, num(b.walkMax, 0, 30, 10)); }
   res.json(simCfg);
 }));
+// Makes sure the opposite direction of a route exists (same two places swapped, same vehicle type) and returns it. Routes are meant to exist as a back-and-forth pair.
+async function ensureReturnRoute(a) {
+  let [b] = await q('SELECT * FROM routes WHERE origin=? AND destination=? AND vehicle_type=? AND active=1', [a.destination, a.origin, a.vehicle_type]);
+  if (!b) { const ins = await q('INSERT INTO routes(origin,destination,vehicle_type,fare,origin_lat,origin_lng,dest_lat,dest_lng) VALUES(?,?,?,?,?,?,?,?)', [a.destination, a.origin, a.vehicle_type, 0, a.dest_lat, a.dest_lng, a.origin_lat, a.origin_lng]); [b] = await q('SELECT * FROM routes WHERE id=?', [ins.insertId]); warmRoads().catch(() => {}); }
+  return b;
+}
 // POST /api/admin/roundtrips: Admin: schedules outbound AND return trips for one vehicle; creates the return route if needed and approves the vehicle for both.
 app.post('/api/admin/roundtrips', admin, wrap(async (req, res) => { // one vehicle, one route: schedules the outbound AND the return trips (the return route is created if it does not exist)
   const count = Math.max(1, Math.min(10, +req.body.count || 1)), wait = Math.max(1, Math.min(60, +req.body.turnaround || 5)), m = /^(\d{1,2}):(\d{2})/.exec(String(req.body.first || ''));
   if (!m || +m[1] > 23 || +m[2] > 59) return res.status(400).json({ error: 'Enter the first departure as HH:MM (24-hour), for example 07:30.' });
   const [v] = await q('SELECT id FROM vehicles WHERE id=? AND active=1', [req.body.vehicleId]), [a] = await q('SELECT * FROM routes WHERE id=? AND active=1', [req.body.routeId]);
   if (!v || !a) return res.status(400).json({ error: 'Pick a vehicle and a route.' });
-  let [b] = await q('SELECT * FROM routes WHERE origin=? AND destination=? AND vehicle_type=? AND active=1', [a.destination, a.origin, a.vehicle_type]);
-  if (!b) { const ins = await q('INSERT INTO routes(origin,destination,vehicle_type,fare,origin_lat,origin_lng,dest_lat,dest_lng) VALUES(?,?,?,?,?,?,?,?)', [a.destination, a.origin, a.vehicle_type, 0, a.dest_lat, a.dest_lng, a.origin_lat, a.origin_lng]); [b] = await q('SELECT * FROM routes WHERE id=?', [ins.insertId]); warmRoads().catch(() => {}); }
+  const b = await ensureReturnRoute(a); // routes normally exist in pairs already; this covers older single-direction routes
   await q('INSERT IGNORE INTO vehicle_routes(vehicle_id,route_id) VALUES(?,?),(?,?)', [v.id, a.id, v.id, b.id]); // the vehicle is approved for both directions
   const leg = Math.ceil(routeKm(a) / SPEED_KMH * 60) + 2, gap = leg + wait, t0 = +m[1] * 60 + +m[2]; let added = 0; // minutes for one trip (+2 of slack) and the wait at the end before the next trip
   for (let i = 0; i < count; i++) for (const [rt, off] of [[a, 0], [b, gap]]) {
@@ -909,8 +916,8 @@ async function seed() {
   await q(`INSERT INTO users(name,email,password_hash,role) VALUES ('Demo Student','student@mdc.edu.ph',?, 'student'), ('Demo Driver','driver@mdc.edu.ph',?, 'driver'), ('Demo Admin','admin@mdc.edu.ph',?, 'admin'), ('Demo Conductor','conductor@mdc.edu.ph',?, 'conductor'), ('New Student (not verified)','newstudent@mdc.edu.ph',?, 'student')`, [h, h, h, h, h]);
   await q(`UPDATE users SET discount_status='approved', school='Demo School', student_id_no='DEMO-0001' WHERE email='student@mdc.edu.ph'`); // demo student is already verified; newstudent@ shows the apply -> approve flow
   const [drv] = await q(`SELECT id FROM users WHERE role='driver'`), [cnd] = await q(`SELECT id FROM users WHERE role='conductor'`);
-  const R = [['Zamboanguita', 'Dumaguete (MDC)', 'UV Express', 60, 9.109, 123.199], ['Dauin', 'Dumaguete (MDC)', 'Jeepney', 35, 9.193, 123.263],
-    ['Sibulan', 'Dumaguete (MDC)', 'Jeepney', 25, 9.357, 123.285], ['Valencia', 'Dumaguete (MDC)', 'UV Express', 30, 9.281, 123.253]];
+  const R = [['Zamboanguita', 'Dumaguete', 'UV Express', 60, 9.109, 123.199], ['Dauin', 'Dumaguete', 'Jeepney', 35, 9.193, 123.263],
+    ['Sibulan', 'Dumaguete', 'Jeepney', 25, 9.357, 123.285], ['Valencia', 'Dumaguete', 'UV Express', 30, 9.281, 123.253]];
   for (const [i, [o, d, type, fare, lat, lng]] of R.entries()) {
     const rr = await q('INSERT INTO routes(origin,destination,vehicle_type,fare,origin_lat,origin_lng,dest_lat,dest_lng) VALUES(?,?,?,?,?,?,9.2985,123.2995)', [o, d, type, fare, lat, lng]);
     const vv = await q('INSERT INTO vehicles(plate,capacity,vehicle_type,driver_id,conductor_id) VALUES(?,?,?,?,?)', ['DEMO-00' + (i + 1), type === 'Jeepney' ? 16 : 14, type, drv.id, cnd.id]);
