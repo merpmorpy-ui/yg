@@ -386,9 +386,13 @@ app.post('/api/trips/:id/status', crew, wrap(async (req, res) => {
   if (!['Ongoing', 'Ended'].includes(req.body.status)) return res.status(400).json({ error: 'Bad status.' });
   if (req.body.status === 'Ongoing') { const [b] = await q(`SELECT o.id FROM trips t JOIN trips o ON o.vehicle_id=t.vehicle_id AND o.status='Ongoing' AND o.id<>t.id WHERE t.id=?`, [req.params.id]);
     if (b) return res.status(409).json({ error: 'This vehicle already has a trip in progress. End it first.' }); }
+  const [was] = await q('SELECT status FROM trips WHERE id=?', [req.params.id]); // NEW: what the trip was before, so only a RUNNING trip moves the vehicle
   const r = await q('UPDATE trips t JOIN vehicles v ON v.id=t.vehicle_id SET t.status=? WHERE t.id=? AND ? IN (v.driver_id, v.conductor_id)', [req.body.status, req.params.id, req.user.id]);
   if (!r.affectedRows) return res.status(404).json({ error: 'Trip not found.' });
-  if (req.body.status === 'Ended') { const pos = await posOf(req.params.id); for (const p of await q(`SELECT id FROM reservations WHERE trip_id=? AND status='Boarded'`, [req.params.id])) await settleFare(p.id, { at: pos.total, total: pos.total }, 'Alighted'); } // anyone still on board rode to the end of the route
+  if (req.body.status === 'Ended') {
+    if (was && was.status === 'Ongoing') { const [tv] = await q('SELECT t.vehicle_id, r.destination FROM trips t JOIN routes r ON r.id=t.route_id WHERE t.id=?', [req.params.id]); if (tv) await q('UPDATE vehicles SET location=? WHERE id=?', [tv.destination, tv.vehicle_id]); } // NEW: same as finishTrip(): the vehicle is now at the destination, and stays there overnight
+    const pos = await posOf(req.params.id); for (const p of await q(`SELECT id FROM reservations WHERE trip_id=? AND status='Boarded'`, [req.params.id])) await settleFare(p.id, { at: pos.total, total: pos.total }, 'Alighted'); // anyone still on board rode to the end of the route
+  }
   io.to('trip:' + req.params.id).emit('tripStatus', { tripId: +req.params.id, status: req.body.status }); io.emit('trips', {}); res.json({ ok: true });
 }));
 
@@ -591,6 +595,24 @@ app.get('/api/admin/overview', admin, wrap(async (_, res) => { // data for the a
     (SELECT COUNT(*) FROM reservations x WHERE x.trip_id=t.id AND x.status IN ('Reserved','Paid','Boarded')) AS booked
     FROM trips t JOIN routes r ON r.id=t.route_id JOIN vehicles v ON v.id=t.vehicle_id WHERE t.status<>'Ended' AND t.trip_date=CURDATE() ORDER BY t.depart_time LIMIT 6`);
   res.json({ ...c, days, upcoming });
+}));
+// money collected in a period, with the bars for the chart
+app.get('/api/admin/income', admin, wrap(async (req, res) => { 
+  const period = ['today', 'week', 'month', 'year'].includes(req.query.period) ? req.query.period : 'today';
+  const from = { today: 'CURDATE()', week: 'CURDATE() - INTERVAL 6 DAY', month: `DATE_FORMAT(CURDATE(), '%Y-%m-01')`, year: 'MAKEDATE(YEAR(CURDATE()), 1)' }[period];            // fixed SQL text, never user input
+  const bucket = { today: 'HOUR(p.created_at)', week: `DATE_FORMAT(p.created_at, '%Y-%m-%d')`, month: 'DAY(p.created_at)', year: 'MONTH(p.created_at)' }[period];      // one bar per hour / day / day / month
+  const [tot] = await q(`SELECT COALESCE(SUM(CASE WHEN p.status='Paid' THEN p.amount END), 0) AS total, COALESCE(SUM(p.refund), 0) AS refunds FROM payments p WHERE p.created_at >= ${from}`);
+  const [bk] = await q(`SELECT COUNT(*) AS n FROM reservations WHERE created_at >= ${from} AND status NOT IN ('Cancelled','NoShow')`);
+  const byRoute = await q(`SELECT r.id, r.origin, r.destination, COALESCE(SUM(p.amount), 0) AS revenue FROM routes r
+    LEFT JOIN trips t ON t.route_id=r.id LEFT JOIN reservations x ON x.trip_id=t.id LEFT JOIN payments p ON p.reservation_id=x.id AND p.status='Paid' AND p.created_at >= ${from}
+    GROUP BY r.id, r.origin, r.destination HAVING revenue > 0 ORDER BY revenue DESC`);
+  const got = new Map((await q(`SELECT ${bucket} AS k, SUM(p.amount) AS total FROM payments p WHERE p.status='Paid' AND p.created_at >= ${from} GROUP BY k`)).map(r => [String(r.k), +r.total]));
+  const now = new Date(), MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'], p2 = n => String(n).padStart(2, '0'), chart = [];
+  if (period === 'today') for (let h = 0; h < 24; h++) chart.push({ label: `${h}h`, total: got.get(String(h)) || 0 });
+  if (period === 'week') for (let i = 6; i >= 0; i--) { const d = new Date(now); d.setDate(d.getDate() - i); chart.push({ label: d.toLocaleDateString('en-US', { weekday: 'short' }), total: got.get(`${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`) || 0 }); }
+  if (period === 'month') for (let d = 1; d <= now.getDate(); d++) chart.push({ label: String(d), total: got.get(String(d)) || 0 });
+  if (period === 'year') for (let m = 1; m <= now.getMonth() + 1; m++) chart.push({ label: MON[m - 1], total: got.get(String(m)) || 0 });
+  res.json({ period, total: +tot.total, refunds: +tot.refunds, bookings: bk.n, byRoute: byRoute.map(r => ({ ...r, revenue: +r.revenue })), chart });
 }));
 // GET /api/admin/report: Admin: money collected per route.
 app.get('/api/admin/report', admin, wrap(async (_, res) => res.json(await q(

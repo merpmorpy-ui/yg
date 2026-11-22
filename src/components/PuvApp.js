@@ -57,7 +57,7 @@ const Link = ({ t, onPress, danger }) => <TouchableOpacity onPress={onPress}><Te
 // Standard text box.
 const Field = p => <TextInput placeholderTextColor={C.mute} autoCapitalize="none" {...p} style={s.in} />;
 // Row of tappable choices; the chosen one is highlighted.
-const Pills = ({ items, value, onPick }) => <View style={s.pills}>{items.map(([k, l]) => <TouchableOpacity key={String(k)} style={[s.pill, value === k && s.pillOn]} onPress={() => onPick(k)}><Text style={value === k ? s.pillTxtOn : s.pillTxt}>{l}</Text></TouchableOpacity>)}</View>;
+const Pills = ({ items, value, onPick }) => <View style={s.pills}>{items.map(([k, l]) => <TouchableOpacity key={String(k)} style={[s.pill, value === k && s.pillOn]} onPress={() => onPick(k)}><Text style={[value === k ? s.pillTxtOn : s.pillTxt, { fontWeight: '600' }]}>{l}</Text></TouchableOpacity>)}</View>;
 const hit = (q, ...parts) => !q.trim() || parts.join(' ').toLowerCase().includes(q.trim().toLowerCase()); // does the search text match any of these words?
 const STEP = 8; // cards shown before "Show more"
 function useMore() { const [n, setN] = useState(STEP); return [n, () => setN(n + STEP), () => setN(STEP)]; } // [how many to show, show more, start over]
@@ -443,18 +443,40 @@ function Admin({ call, user, onLogout }) {
   return (<Shell user={user} onLogout={onLogout} tab={tab} setTab={setTab} tabs={[['overview', 'Overview'], ['routes', 'Routes'], ['veh', 'Vehicles'], ['sim', 'Simulation'], ['acct', 'Accounts']]}>
     {tab === 'overview' ? <Overview call={call} /> : tab === 'routes' ? <Routes call={call} /> : tab === 'acct' ? <Accounts call={call} /> : tab === 'sim' ? <SimulationTab call={call} /> : <Vehicles call={call} />}</Shell>);
 }
+// simple bars: one per hour, day or month. The area has a fixed height, so the page never jumps when the period changes.
+function IncomeChart({ data }) { 
+  const max = Math.max(1, ...data.map(x => x.total)), every = data.length > 12 ? Math.ceil(data.length / 8) : 1;
+  return (<View>
+    <View style={{ height: 124, flexDirection: 'row', alignItems: 'flex-end', marginTop: 10 }}>
+      {data.map((x, i) => <View key={i} style={{ flex: 1, alignItems: 'center', justifyContent: 'flex-end' }}>
+        <View style={{ width: '70%', height: x.total ? Math.max(3, Math.round(x.total / max * 100)) : 1, backgroundColor: x.total ? '#0f766e' : '#d1d5db', borderRadius: 3 }} />
+        <Text numberOfLines={1} style={{ fontSize: 10, color: '#6b7280', height: 16, width: 36, textAlign: 'center', marginTop: 2 }}>{i % every === 0 ? x.label : ''}</Text></View>)}
+    </View>
+    <Text style={s.mut}>{max > 1 ? `Highest bar: ${peso(max)}` : 'No money collected in this period yet.'}</Text></View>);
+}
 
 // Admin overview: today's numbers and next departures; income and bookings on request.
-function Overview({ call }) { // today at a glance; the longer lists are one tap away
-  const [d] = useLoad(call, '/api/admin/overview'), [rep] = useLoad(call, '/api/admin/report'), [bk] = useLoad(call, '/api/admin/reservations'), [more, setMore] = useState(false);
+function Overview({ call }) { // today at a glance; the money part follows the period chosen
+  const [d] = useLoad(call, '/api/admin/overview'), [bk] = useLoad(call, '/api/admin/reservations'), [more, setMore] = useState(false);
+  const [period, setPeriod] = useState('today'), [inc] = useLoad(call, `/api/admin/income?period=${period}`), [last, setLast] = useState(null);
+  useEffect(() => { if (inc && inc.period === period) setLast(inc); }, [inc, period]); // keep showing the old numbers until the new ones arrive, so nothing flickers
   if (!d) return <Text style={s.mut}>Loading…</Text>;
-  const stats = [['Reserved online today', d.online_today], ['Walk-ins today', d.walkins_today], ['Boarded today', d.boarded_today], ['On board now', d.boarded], ['Waiting to pay', d.unpaid], ['Money collected', peso(d.revenue)]];
+  const PERIODS = [['today', 'Today'], ['week', 'This week'], ['month', 'This month'], ['year', 'This year']], words = { today: 'today', week: 'in the last 7 days', month: 'this month', year: 'this year' };
+  const stats = [['Reserved online today', d.online_today], ['Walk-ins today', d.walkins_today], ['Boarded today', d.boarded_today], ['On board now', d.boarded], ['Waiting to pay', d.unpaid]];
   return (<><View style={s.pills}>{stats.map(([l, n]) => <View key={l} style={s.stat}><Text style={s.statNum}>{n}</Text><Text style={s.mut}>{l}</Text></View>)}</View>
-    {d.refunds > 0 && <Text style={s.mut}>{peso(d.refunds)} to return to students after shorter rides.</Text>}
+    <Text style={[s.h, { marginTop: 12 }]}>Money collected</Text>
+    <Pills items={PERIODS} value={period} onPick={setPeriod} />
+    <View style={s.card}>
+      <View style={s.rowBetween}><View><Text style={s.mut}>Collected {words[period]}</Text><Text style={s.fare}>{last ? peso(last.total) : '…'}</Text></View>
+        <View><Text style={s.mut}>Bookings</Text><Text style={s.b}>{last ? last.bookings : '…'}</Text></View></View>
+      <View style={{ minHeight: 20 }}>{!!last && last.refunds > 0 && <Text style={s.mut}>{peso(last.refunds)} to return to students after shorter rides.</Text>}</View>
+      {last ? <IncomeChart data={last.chart} /> : <View style={{ height: 150 }} />}</View>
     <Text style={[s.h, { marginTop: 12 }]}>Next departures</Text>{!d.upcoming.length && <Text style={s.mut}>No departures scheduled.</Text>}
     {d.upcoming.slice(0, 4).map(t => <View key={t.id} style={s.item}><View><Text style={s.b}>{hm(t.depart_time)} · {t.origin} → {t.destination}</Text><Text style={s.mut}>{t.status}</Text></View><Text style={s.b}>{t.booked}/{t.capacity} seats</Text></View>)}
     <View style={s.row}><Link t={more ? 'Hide details' : 'Show income by route and recent bookings'} onPress={() => setMore(!more)} /></View>
-    {more && <><Text style={[s.h, { marginTop: 12 }]}>Money collected by route</Text>{(rep || []).map(r => <View key={r.id} style={s.item}><Text style={s.b}>{r.origin} → {r.destination}</Text><Text style={s.b}>{peso(r.revenue)}</Text></View>)}
+    {more && <><Text style={[s.h, { marginTop: 12 }]}>Money collected by route ({PERIODS.find(p => p[0] === period)[1].toLowerCase()})</Text>
+      {last && !last.byRoute.length && <Text style={s.mut}>No money collected {words[period]}.</Text>}
+      {(last ? last.byRoute : []).map(r => <View key={r.id} style={s.item}><Text style={s.b}>{r.origin} → {r.destination}</Text><Text style={s.b}>{peso(r.revenue)}</Text></View>)}
       <Text style={[s.h, { marginTop: 16 }]}>Recent bookings</Text>
       {(bk || []).slice(0, 8).map(r => <View key={r.id} style={s.item}><View style={{ flex: 1 }}><Text style={s.b}>RSV{1000 + r.id} · {r.name} · Seat {r.seat_no}</Text>
         <Text style={s.mut}>{r.origin} → {r.destination} · {hm(r.depart_time)} · {peso(r.fare)}</Text></View><Text style={s.mut}>{r.status}{r.pay_status ? ' · paid' : ''}</Text></View>)}</>}</>);
