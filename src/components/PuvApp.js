@@ -159,17 +159,18 @@ function Explore({ call, pick }) { // 1) where to  2) choose the vehicle  3) dep
   const sorted = routes ? [...routes].sort((a, b) => `${a.origin} ${a.destination} ${a.vehicle_type}`.localeCompare(`${b.origin} ${b.destination} ${b.vehicle_type}`)) : []; // same order every time
   const r = routes && (routes.find(x => x.id === selId) || sorted[0]);
   const [trips, loadTrips] = useLoad(call, `/api/routes/${r ? r.id : 0}/trips`);
-  useEffect(() => { S().on('trips', loadTrips); return () => S().off('trips', loadTrips); }, [loadTrips]);
-  useEffect(() => { // the server pushes each driver's GPS + ETA for every ongoing trip of this route
+  useEffect(() => { const id = setInterval(loadTrips, 30000); S().on('trips', loadTrips); return () => { clearInterval(id); S().off('trips', loadTrips); }; }, [loadTrips]); // also every 30 s, so passed times grey out by themselves
+  useEffect(() => { // the server pushes each vehicle's position + ETA for every ongoing trip of this route
     setBuses({});
     const ongoing = (trips || []).filter(t => t.status === 'Ongoing'), on = d => ongoing.some(t => t.id === d.tripId) && setBuses(b => ({ ...b, [d.tripId]: d }));
     S().on('location', on); ongoing.forEach(t => S().emit('join', t.id));
     return () => S().off('location', on);
   }, [trips]);
   if (!r) return <Text style={s.mut}>{err || 'Loading…'}</Text>;
+  const closed = x => x.status === 'Ended' || (x.status === 'Scheduled' && x.late); // finished, or its departure time has passed without leaving
   const list = trips || [], vehs = [...new Map(list.map(x => [x.vehicle_id, x])).values()].sort((a, b) => String(a.plate).localeCompare(String(b.plate))); // the vehicles that run this route today, always in the same order
-  const veh = vehs.find(x => x.vehicle_id === vehId) || vehs.find(x => list.some(y => y.vehicle_id === x.vehicle_id && y.status !== 'Ended')) || vehs[0];
-  const mine = veh ? list.filter(x => x.vehicle_id === veh.vehicle_id).sort((a, b) => String(a.depart_time).localeCompare(String(b.depart_time))) : [], t = mine.find(x => x.id === slotId) || mine.find(x => x.status !== 'Ended'), left = t ? t.capacity - t.taken : 0, busList = Object.values(buses);
+  const veh = vehs.find(x => x.vehicle_id === vehId) || vehs.find(x => list.some(y => y.vehicle_id === x.vehicle_id && !closed(y))) || vehs[0];
+  const mine = veh ? list.filter(x => x.vehicle_id === veh.vehicle_id).sort((a, b) => String(a.depart_time).localeCompare(String(b.depart_time))) : [], t = mine.find(x => x.id === slotId) || mine.find(x => !closed(x)), left = t ? t.capacity - t.taken : 0, busList = Object.values(buses);
   return (<><Text style={s.h}>Where are you going?</Text>
     <Pills items={sorted.map(x => [x.id, `${x.origin} → ${x.destination} · ${x.vehicle_type}`])} value={r.id} onPick={id => { setSelId(id); setVehId(null); setSlotId(null); }} />
     <View style={s.card}><Text style={s.b}>Choose your vehicle</Text>
@@ -177,15 +178,17 @@ function Explore({ call, pick }) { // 1) where to  2) choose the vehicle  3) dep
       <Pills items={vehs.map(x => [x.vehicle_id, `${x.plate} · ${x.vehicle_type}`])} value={veh ? veh.vehicle_id : null} onPick={id => { setVehId(id); setSlotId(null); }} />
       <View style={{ minHeight: 22 }}>{veh && <Text style={s.mut}>Driver: {veh.driver_name || 'not assigned yet'} · {veh.capacity} seats</Text>}</View>
       <Text style={[s.b, { marginTop: 12 }]}>Pick a departure time</Text>
-      <View style={s.pills}>{mine.map(x => <TouchableOpacity key={x.id} disabled={x.status === 'Ended'} style={[s.pill, t && t.id === x.id && s.pillOn, x.status === 'Ended' && { opacity: 0.4 }]} onPress={() => setSlotId(x.id)}>
-        <Text style={t && t.id === x.id ? s.pillTxtOn : s.pillTxt}>{hm(x.depart_time)}</Text></TouchableOpacity>)}</View>
+      <View style={s.pills}>{mine.map(x => <TouchableOpacity key={x.id} disabled={closed(x)} style={[s.pill, t && t.id === x.id && s.pillOn, closed(x) && { opacity: 0.4 }]} onPress={() => setSlotId(x.id)}>
+        <Text style={[t && t.id === x.id ? s.pillTxtOn : s.pillTxt, { fontWeight: '600' }]}>{hm(x.depart_time)}</Text></TouchableOpacity>)}</View>
       <View style={{ minHeight: 48 }}>
-        {t && <Text style={left ? s.ok : s.err}>{t.status === 'Ongoing' ? 'On the way · ' : ''}{left ? `${left} of ${t.capacity} seats left` : 'Full'}</Text>}
+        {!!mine.length && !t && <Text style={s.err}>No more departures today for this vehicle.</Text>}
+        {t && closed(t) && <Text style={s.err}>{t.status === 'Ended' ? 'This trip has finished.' : 'This departure time has already passed.'}</Text>}
+        {t && !closed(t) && <Text style={left ? s.ok : s.err}>{t.status === 'Ongoing' ? 'On the way · ' : ''}{left ? `${left} of ${t.capacity} seats left` : 'Full'}</Text>}
         {t && buses[t.id] && <Text style={s.b}>This vehicle arrives in about {buses[t.id].etaMin} min</Text>}
       </View>
       <View style={[s.rowBetween, { marginTop: 12 }]}><View><Text style={s.mut}>You pay</Text><Text style={s.fare}>{peso(r.discount ? r.my_fare : r.fare)}</Text></View><Text style={s.mut}>{r.vehicle_type} · {r.km} km</Text></View>
       <View style={{ minHeight: 36 }}><Text style={s.mut}>Regular {peso(r.fare)} · Student {peso(r.student_fare)}{r.discount ? ' · discount applied' : ''}. The final fare follows the distance you travel.</Text></View>
-      <Btn t="Choose a seat" off={!t || !left} onPress={() => pick(r, t)} /></View>
+      <Btn t="Choose a seat" off={!t || closed(t) || !left} onPress={() => pick(r, t)} /></View>
     {busList.length > 0 && !showMap && <ProgressLine route={r} buses={busList} />}
     {Platform.OS === 'web' && <View style={s.row}><Link t={showMap ? 'Hide map' : 'Show route map'} onPress={() => setShowMap(!showMap)} /></View>}
     {showMap && Platform.OS === 'web' && <RouteMap route={r} buses={busList} />}
@@ -348,40 +351,32 @@ const PAX = cfg => [['Regular', 0], ['Student', cfg.student_discount / 100], ['S
 
 // Driver/conductor screens (Trip, Seats, Scan tickets). Running a simulation is done by the SERVER (same engine as the automatic simulation); the crew only starts or stops it.
 function Crew({ call, user, onLogout }) {
-  const [trips, load] = useLoad(call, '/api/driver/trips'), [opts] = useLoad(call, '/api/crew/routes'), [activeId, setActiveId] = useState(null), [sharing, setSharing] = useState(null), [err, setErr] = useState(''), [tab, setTab] = useState('trip'), [extra, setExtra] = useState(false);
+  const [trips, load] = useLoad(call, '/api/driver/trips'), [opts] = useLoad(call, '/api/crew/routes'), [activeId, setActiveId] = useState(null), [err, setErr] = useState(''), [tab, setTab] = useState('trip'), [extra, setExtra] = useState(false);
   const active = trips && trips.find(x => x.id === activeId);
-  useEffect(() => { const id = setInterval(load, 5000); S().on('trips', load); return () => { clearInterval(id); S().off('trips', load); }; }, [load]); // keeps the trip list up to date (Running (auto), Finished)
-  useEffect(() => { if (sharing && trips && trips.some(x => x.id === sharing.id && x.status === 'Ended')) setSharing(null); }, [trips, sharing]); // the trip ended at its destination: stop sending the demo GPS
-  useEffect(() => { // demo GPS for a trip the crew started by hand: the vehicle drives along the road while the trip is Ongoing
-    if (!sharing) return;
-    const P = sharing.path && sharing.path.length > 1 ? sharing.path : [[sharing.o_lat, sharing.o_lng], [sharing.d_lat, sharing.d_lng]]; let t = 0;
-    const id = setInterval(() => { t = Math.min(1, t + 0.02); const k = t * (P.length - 1), i = Math.min(Math.floor(k), P.length - 2), f = k - i;
-      S().emit('gps', { tripId: sharing.id, lat: P[i][0] + (P[i + 1][0] - P[i][0]) * f, lng: P[i][1] + (P[i + 1][1] - P[i][1]) * f }); }, 2000);
-    return () => clearInterval(id);
-  }, [sharing]);
-  const openTrip = t => { setActiveId(t.id); if (t.status === 'Ongoing') setSharing(t); setTab('seats'); };
-  const setStatus = (t, status) => call(`/api/trips/${t.id}/status`, 'POST', { status }).then(() => { setErr(''); if (status === 'Ongoing') openTrip({ ...t, status }); else { setSharing(null); setActiveId(null); setTab('trip'); } load(); }).catch(e => setErr(e.message));
-  const simulate = (t, stop) => call(`/api/trips/${t.id}/simulate`, 'POST', stop ? { stop: true } : {}).then(() => { setErr(''); setSharing(null); if (!stop) { setActiveId(t.id); setTab('seats'); } load(); }).catch(e => setErr(e.message)); // start/stop the simulation of this trip on the server
+  useEffect(() => { const id = setInterval(load, 5000); S().on('trips', load); return () => { clearInterval(id); S().off('trips', load); }; }, [load]); // keeps the trip list up to date (Running, Finished)
+  const openTrip = t => { setActiveId(t.id); setTab('seats'); };
+  const setStatus = (t, status) => call(`/api/trips/${t.id}/status`, 'POST', { status }).then(() => { setErr(''); if (status === 'Ongoing') openTrip({ ...t, status }); else { setActiveId(null); setTab('trip'); } load(); }).catch(e => setErr(e.message));
   const startNow = o => call('/api/crew/trips', 'POST', { vehicleId: o.vehicle_id, routeId: o.route_id }).then(r => call('/api/driver/trips').then(list => {
     const t = list.find(x => x.id === r.id); load(); setErr(''); setExtra(false); if (t) openTrip(t); })).catch(e => setErr(e.message));
   return (<Shell user={user} onLogout={onLogout} tab={tab} setTab={setTab} tabs={[['trip', 'Trip'], ['seats', 'Seats'], ['scan', 'Scan tickets']]}>
     {tab === 'trip' ? <>
-      {!!err && <Text style={s.err}>{err}</Text>}{sharing && <Text style={s.ok}>Trip running. Sharing the vehicle location (demo GPS).</Text>}
-      <Text style={s.h}>Today's trips</Text>{trips && !trips.length && <Text style={s.mut}>No trips scheduled for you today.</Text>}
-      {(trips || []).map(t => <View key={t.id} style={s.card}><Text style={s.b}>{hm(t.depart_time)} · {t.origin} → {t.destination}</Text><Text style={s.mut}>{t.status === 'Scheduled' ? 'Not started' : t.status === 'Ongoing' ? (t.auto ? 'Running (auto)' : 'Running') : 'Finished'} · {t.route_km} km</Text>
+      {!!err && <Text style={s.err}>{err}</Text>}
+      <Text style={s.h}>Today's trips</Text><Text style={s.mut}>When you start a trip, the vehicle drives the route by itself and its location is shared with the students.</Text>
+      {trips && !trips.length && <Text style={s.mut}>No trips scheduled for you today.</Text>}
+      {(trips || []).map(t => <View key={t.id} style={s.card}><Text style={s.b}>{hm(t.depart_time)} · {t.origin} → {t.destination}</Text><Text style={s.mut}>{t.status === 'Scheduled' ? 'Not started' : t.status === 'Ongoing' ? 'Running' : 'Finished'} · {t.route_km} km</Text>
         {t.status === 'Scheduled' && <Btn t="Start trip" onPress={() => setStatus(t, 'Ongoing')} />}
         {t.status === 'Ongoing' && <Btn t="Open seats" onPress={() => openTrip(t)} />}
-        {t.status !== 'Ended' && (t.auto ? <Btn ghost t="Stop simulation" onPress={() => simulate(t, true)} /> : <Btn ghost t="Run simulation" onPress={() => simulate(t)} />)}
         {t.status === 'Ongoing' && <View style={s.row}><ConfirmLink label="End trip" onConfirm={() => setStatus(t, 'Ended')} /></View>}</View>)}
       <View style={s.row}><Link t={extra ? 'Close' : 'Start an extra trip now'} onPress={() => setExtra(!extra)} /></View>
       {extra && <>{opts && !opts.length && <Text style={s.mut}>No approved routes for your vehicle yet. Ask the admin to approve one.</Text>}
         {(opts || []).map(o => <View key={o.vehicle_id + '-' + o.route_id} style={s.card}><Text style={s.b}>{o.origin} → {o.destination}</Text><Text style={s.mut}>{o.vehicle_type} · {o.plate}</Text><Btn t="Start now" onPress={() => startNow(o)} /></View>)}</>}</>
     : !active ? <Text style={s.mut}>Start a trip first: go to the Trip tab and tap "Start trip".</Text>
     : <><View style={s.rowBetween}><Text style={s.b}>{hm(active.depart_time)} · {active.origin} → {active.destination}</Text>{active.status === 'Ongoing' && <ConfirmLink label="End trip" onConfirm={() => setStatus(active, 'Ended')} />}</View>
-      {active.auto && <Text style={s.ok}>Simulation running (auto)</Text>}
+      {active.status === 'Ongoing' && <Text style={s.ok}>Trip running. The vehicle's location is shared automatically.</Text>}
       {tab === 'seats' ? <SeatManager key={active.id} call={call} trip={active} /> : <Scan call={call} live={active} />}</>}
   </Shell>);
 }
+
 
 // Crew seat map: mark walk-ins, board or drop passengers, see live fares of those on board.
 function SeatManager({ call, trip }) { // tap free seats = walk-in passengers (cash); tap an occupied seat = board / get off. Every fare follows the distance that passenger travels.
@@ -440,8 +435,8 @@ function Scan({ call, live }) { // validates QR e-tickets: camera (web or phone)
 // Admin screens: Overview, Routes, Vehicles, Simulation, Accounts.
 function Admin({ call, user, onLogout }) {
   const [tab, setTab] = useState('overview');
-  return (<Shell user={user} onLogout={onLogout} tab={tab} setTab={setTab} tabs={[['overview', 'Overview'], ['routes', 'Routes'], ['veh', 'Vehicles'], ['sim', 'Simulation'], ['acct', 'Accounts']]}>
-    {tab === 'overview' ? <Overview call={call} /> : tab === 'routes' ? <Routes call={call} /> : tab === 'acct' ? <Accounts call={call} /> : tab === 'sim' ? <SimulationTab call={call} /> : <Vehicles call={call} />}</Shell>);
+  return (<Shell user={user} onLogout={onLogout} tab={tab} setTab={setTab} tabs={[['overview', 'Overview'], ['routes', 'Routes'], ['veh', 'Vehicles'], ['acct', 'Accounts']]}>
+    {tab === 'overview' ? <Overview call={call} /> : tab === 'routes' ? <Routes call={call} /> : tab === 'acct' ? <Accounts call={call} /> : <Vehicles call={call} />}</Shell>);
 }
 // simple bars: one per hour, day or month. The area has a fixed height, so the page never jumps when the period changes.
 function IncomeChart({ data }) { 
@@ -482,29 +477,7 @@ function Overview({ call }) { // today at a glance; the money part follows the p
         <Text style={s.mut}>{r.origin} → {r.destination} · {hm(r.depart_time)} · {peso(r.fare)}</Text></View><Text style={s.mut}>{r.status}{r.pay_status ? ' · paid' : ''}</Text></View>)}</>}</>);
 }
 
-// Admin: switch the automatic simulation on/off, set its speed and walk-ins, and see today's trips per vehicle. (Round trips are made in the Routes tab.)
 
-function SimulationTab({ call }) {
-  const [d, load] = useLoad(call, '/api/admin/simulation'), [msg, setMsg] = useState('');
-  useEffect(() => { const id = setInterval(load, 4000); S().on('trips', load); return () => { clearInterval(id); S().off('trips', load); }; }, [load]);
-  if (!d) return <Text style={s.mut}>Loading…</Text>;
-  const set = body => call('/api/admin/simulation', 'PUT', body).then(load).catch(e => setMsg(e.message));
-  const replan = () => call('/api/admin/replan', 'POST').then(r => { setMsg(`Departures planned again (${r.cleared} unbooked trips were reassigned).`); load(); }).catch(e => setMsg(e.message));
-  const rows = d.timeline || [], plates = [...new Set(rows.map(r => r.plate))], label = r => r.status === 'Ongoing' ? (r.auto ? 'Running (auto)' : 'Running') : r.status === 'Ended' ? 'Finished' : 'Waiting';
-  return (<><Text style={s.h}>Automatic simulation</Text><View style={s.card}>
-    <Text style={s.mut}>When a departure time arrives, the vehicle that is free at the start runs the route by itself, with its driver and random walk-in passengers. At the end it rests, then drives back (or takes the next departure from there). It keeps going until every departure of the day is done, and continues tomorrow from where each vehicle stopped.</Text>
-    <Pills items={[[true, 'On'], [false, 'Off']]} value={d.on} onPick={v => set({ on: v })} />
-    <Text style={s.lbl}>Speed (the vehicle runs 30-50 km/h, sped up)</Text><Pills items={[[5, 'x5'], [10, 'x10'], [20, 'x20']]} value={d.mult} onPick={v => set({ mult: v })} />
-    <Text style={s.lbl}>Rest at the end of a trip</Text><Pills items={[[1, '1 min'], [2, '2 min'], [5, '5 min']]} value={d.wait} onPick={v => set({ wait: v })} />
-    <Text style={s.lbl}>Walk-in passengers per trip</Text><Pills items={[['3-5', '3 to 5'], ['5-10', '5 to 10'], ['10-15', '10 to 15']]} value={`${d.walkMin}-${d.walkMax}`} onPick={v => set({ walkMin: +v.split('-')[0], walkMax: +v.split('-')[1] })} />
-    {d.done ? <Text style={s.ok}>All of today's schedules are done. The simulation continues tomorrow.</Text> : rows.length > 0 && <Text style={s.mut}>{d.remaining} departure{d.remaining === 1 ? '' : 's'} still to run today.</Text>}
-    <View style={s.row}><Link t="Plan today's departures again" onPress={replan} /></View>
-    {!!msg && <Text style={s.err}>{msg}</Text>}</View>
-    <Text style={s.h}>Vehicles now</Text>{!(d.fleet || []).length && <Text style={s.mut}>No vehicles yet.</Text>}
-    {(d.fleet || []).map(v => <View key={v.id} style={s.card}><Text style={s.b}>{v.plate} · {v.state}</Text><Text style={s.mut}>At {v.location || 'its first terminal'} · {v.done_today} of {v.trips_today} trips done{v.next_at ? ` · next departure ${v.next_at}` : ''}</Text></View>)}
-    <Text style={s.h}>Today</Text>{!rows.length && <Text style={s.mut}>No trips scheduled for today.</Text>}
-    {plates.map(p => <View key={p} style={s.card}><Text style={s.b}>{p}</Text>{rows.filter(r => r.plate === p).map(r => <View key={r.id} style={s.item}><Text style={s.mut}>{hm(r.depart_time)} · {r.origin} → {r.destination}</Text><Text style={r.status === 'Ongoing' ? s.ok : s.mut}>{label(r)}</Text></View>)}</View>)}</>);
-}
 // Admin: schedules the outbound AND return trips of one vehicle on one route (round trips) in one step; the return route is added if needed.
 function RoundTrips({ call, done }) {
   const [vs] = useLoad(call, '/api/admin/vehicles'), [routes] = useLoad(call, '/api/routes');

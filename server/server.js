@@ -168,8 +168,7 @@ async function planDay() {
     const mine = (approved.get(v.id) || []).filter(id => routes.has(id)).sort((a, b) => a - b), first = routes.get(mine[0]);
     return [v.id, { id: v.id, hasDriver: !!v.driver_id, ok: new Set(mine), loc: v.day_loc || (first ? first.origin : null), free: 0, count: 0 }]; // loc = where it is; free = minute of the day when it is ready again
   }));
-  const speed = Math.max(1, simCfg.on ? simCfg.mult : 1), rest = simCfg.on ? simCfg.wait : 10; // minutes of rest at the end of a trip
-  const dur = r => Math.max(1, routeKm(r) / SPEED_KMH * 60 / speed); // minutes one trip takes
+  const speed = RUN_SPEEDUP, rest = 1; // how fast a trip runs in the demo, and minutes of rest at the end of a trip  const dur = r => Math.max(1, routeKm(r) / SPEED_KMH * 60 / speed); // minutes one trip takes
   const mins = t => { const [h, m] = String(t).split(':'); return +h * 60 + +m; };
   const events = [ // the trips that already exist today (their vehicle is fixed) and the new departure times, in order of time
     ...(await q('SELECT vehicle_id, route_id, depart_time FROM trips WHERE trip_date=CURDATE()')).map(t => ({ min: mins(t.depart_time), route: routes.get(t.route_id), v: t.vehicle_id })),
@@ -323,7 +322,7 @@ app.get('/api/routes', auth(), wrap(async (req, res) => { const rate = await rat
   res.json((await q(`SELECT id, origin, destination, vehicle_type, fare, origin_lat, origin_lng, dest_lat, dest_lng FROM routes WHERE active=1`)).map(r => ({ ...r, km: +routeKm(r).toFixed(1), fare: fareOf(routeKm(r), 0), student_fare: fareOf(routeKm(r), SET.student_discount / 100), my_fare: fareOf(routeKm(r), rate), discount: rate, path: roads[rk(r.origin_lat, r.origin_lng, r.dest_lat, r.dest_lng)] || null }))); }));
 // GET /api/routes/:id/trips: Lists today's trips of one route with the VEHICLE (plate, type, driver), departure time, status and seats taken, so the student can choose a vehicle.
 app.get('/api/routes/:id/trips', auth(), wrap(async (req, res) => { await expireUnpaid(); res.json(await q(
-  `SELECT t.id, t.depart_time, t.status, v.id AS vehicle_id, v.plate, v.vehicle_type, v.capacity, dr.name AS driver_name, (SELECT COUNT(*) FROM reservations r WHERE r.trip_id=t.id AND r.status IN ('Reserved','Paid','Boarded')) AS taken
+  `SELECT t.id, t.depart_time, t.status, (t.depart_time <= CURTIME()) AS late, v.id AS vehicle_id, v.plate, v.vehicle_type, v.capacity, dr.name AS driver_name, (SELECT COUNT(*) FROM reservations r WHERE r.trip_id=t.id AND r.status IN ('Reserved','Paid','Boarded')) AS taken
    FROM trips t JOIN vehicles v ON v.id=t.vehicle_id LEFT JOIN users dr ON dr.id=v.driver_id WHERE t.route_id=? AND t.trip_date=CURDATE() AND NOT (t.on_demand=1 AND t.status='Ended') ORDER BY t.depart_time`, [req.params.id])); }));
 // GET /api/trips/:id/seats: Returns a trip's seat count, vehicle type and which seats are taken (used to draw the seat map).
 app.get('/api/trips/:id/seats', auth(), wrap(async (req, res) => {
@@ -344,6 +343,7 @@ app.post('/api/reservations', auth('student'), wrap(async (req, res) => {
   const rate = await rateOf(req.user.id); // only an approved student gets the discount
   const [t] = await q(`SELECT t.status, v.capacity, r.origin_lat, r.origin_lng, r.dest_lat, r.dest_lng FROM trips t JOIN vehicles v ON v.id=t.vehicle_id JOIN routes r ON r.id=t.route_id WHERE t.id=? AND t.trip_date=CURDATE()`, [tripId]);
   if (!t || t.status === 'Ended') return res.status(400).json({ error: 'Trip not available.' });
+  if (t.status === 'Scheduled' && t.late) return res.status(400).json({ error: 'This departure time has already passed. Please choose a later trip.' }); // a trip that has not left yet but whose time is up cannot be booked
   if (!(seat >= 1 && seat <= t.capacity)) return res.status(400).json({ error: 'Invalid seat.' });
   let fare = fareOf(routeKm(t), rate), pk = null;
   if (pickup) { // PICKUP reservation: the student boards along the road, so the fare covers only pickup point -> destination. Everything is re-checked here, never trusted from the phone.
@@ -380,7 +380,7 @@ app.delete('/api/reservations/:id', auth('student'), wrap(async (req, res) => {
 // GET /api/driver/trips: Lists today's trips of the logged-in driver/conductor's vehicle, with the route path and whether a trip runs automatically.
 app.get('/api/driver/trips', crew, wrap(async (req, res) => res.json((await q(
   `SELECT t.id, t.depart_time, t.status, r.origin, r.destination, r.origin_lat o_lat, r.origin_lng o_lng, r.dest_lat d_lat, r.dest_lng d_lng
-   FROM trips t JOIN vehicles v ON v.id=t.vehicle_id JOIN routes r ON r.id=t.route_id WHERE ? IN (v.driver_id, v.conductor_id) AND t.trip_date=CURDATE() AND (t.on_demand=0 OR t.status<>'Ended') ORDER BY t.depart_time`, [req.user.id])).map(t => { const path = roads[rk(t.o_lat, t.o_lng, t.d_lat, t.d_lng)] || null; return { ...t, path, auto: !!simRuns[t.id], route_km: +(path ? pathKm(path) : km(t.o_lat, t.o_lng, t.d_lat, t.d_lng)).toFixed(1) }; }))));
+   FROM trips t JOIN vehicles v ON v.id=t.vehicle_id JOIN routes r ON r.id=t.route_id WHERE ? IN (v.driver_id, v.conductor_id) AND t.trip_date=CURDATE() AND (t.on_demand=0 OR t.status<>'Ended') ORDER BY t.depart_time`, [req.user.id])).map(t => { const path = roads[rk(t.o_lat, t.o_lng, t.d_lat, t.d_lng)] || null; return { ...t, path, route_km: +(path ? pathKm(path) : km(t.o_lat, t.o_lng, t.d_lat, t.d_lng)).toFixed(1) }; }))));
 // POST /api/trips/:id/status: The crew starts or ends a trip. Ending a trip fixes the fare of everyone still on board by the distance travelled.
 app.post('/api/trips/:id/status', crew, wrap(async (req, res) => {
   if (!['Ongoing', 'Ended'].includes(req.body.status)) return res.status(400).json({ error: 'Bad status.' });
@@ -884,127 +884,45 @@ app.post('/api/admin/routes', admin, wrap(async (req, res) => { // a route = ori
   warmRoads().catch(() => {}); // fetch and cache the road paths of the new routes (free OSRM requests)
   res.json({ ok: true, ids });
 }));
+// 1 = real time. 10 = a ride that would take 30 minutes takes 3, so a demo is watchable. Change it here.
+const RUN_SPEEDUP = 4; 
+const runs = {};        // trip id -> a started trip whose vehicle is driving the route
+let runBusy = false, runDay = '';
 
-// ---- AUTOMATIC SIMULATION (demo). When a scheduled departure time arrives, the vehicle runs its route by itself with its assigned driver, at a random 30-50 km/h (sped up by a multiplier),
-// paid students are boarded at departure and random walk-in passengers board and get off along the way; the trip ends at the destination and the vehicle waits before its next (return) trip.
-// It uses the same position, fare and settlement code as a real trip. A real crew can still start or end trips by hand.
-// Settings of the automatic simulation (on/off, speed multiplier, walk-ins per trip, wait between trips).
-const simCfg = { on: false, mult: 10, walkMin: 5, walkMax: 10, wait: 1 }; // wait = real minutes before a vehicle may start its next trip
-// simRuns = trips the simulation is driving now; simFree = when each vehicle may start its next trip.
-const simRuns = {}, simFree = {};
-const simBack = {}; // vehicle id -> { to, until }: a vehicle driving back, empty, to the terminal of its next departure
-let simDay = '';
-const backMs = r => Math.max(4000, routeKm(r) / (SPEED_KMH * simCfg.mult) * 3600000); // the way back takes as long as a normal trip (sped up the same way)
-
-// The GPS point that is d km along a path (used to move the simulated vehicle).
 function pointAt(P, cum, d) { // the point d km from the start of the route
   if (d <= 0) return P[0]; if (d >= cum[cum.length - 1]) return P[P.length - 1];
   let i = 1; while (cum[i] < d) i++;
   const f = (d - cum[i - 1]) / ((cum[i] - cum[i - 1]) || 1); return [P[i - 1][0] + (P[i][0] - P[i - 1][0]) * f, P[i - 1][1] + (P[i][1] - P[i - 1][1]) * f];
 }
-// Starts the simulation of a trip (by itself at its departure time, or when the crew asks): marks it Ongoing, boards the students who paid, and prepares random walk-in passengers.
-async function simStart(tr) {
-  const [cur] = await q('SELECT status FROM trips WHERE id=?', [tr.id]); if (!cur || cur.status === 'Ended' || simRuns[tr.id]) return false; // one run per trip
-  const [r] = await q('SELECT origin_lat, origin_lng, dest_lat, dest_lng FROM routes WHERE id=?', [tr.route_id]); if (!r) return false;
-  if (cur.status === 'Scheduled') { const u = await q(`UPDATE trips SET status='Ongoing' WHERE id=? AND status='Scheduled'`, [tr.id]); if (!u.affectedRows) return false; } // a trip the crew already started is simply taken over
-  const path = pathOf(r), cum = [0]; for (let i = 1; i < path.length; i++) cum.push(cum[i - 1] + km(path[i - 1][0], path[i - 1][1], path[i][0], path[i][1]));
-  const total = cum[cum.length - 1], n = simCfg.walkMin + Math.floor(Math.random() * (simCfg.walkMax - simCfg.walkMin + 1));
-  const plan = Array.from({ length: n }, () => { const at = Math.random() * total * 0.8; return { at, drop: Math.min(total, at + 1 + Math.random() * (total - at)) }; }).sort((a, b) => a.at - b.at);
-  simRuns[tr.id] = { id: tr.id, vehicle_id: tr.vehicle_id, route: r, path, cum, total, d: 0, speed: 40, tick: 0, plan, pax: [], busy: false };
-  await q(`UPDATE reservations SET status='Boarded', board_km=0 WHERE trip_id=? AND status='Paid' AND source='app'`, [tr.id]); // students who reserved and paid board at the terminal
-  io.to('trip:' + tr.id).emit('tripStatus', { tripId: tr.id, status: 'Ongoing' }); io.to('trip:' + tr.id).emit('seats', { tripId: tr.id }); io.emit('trips', {});
-  return true;
-}
-// Ends a simulated trip at its destination: fixes everyone's fare, frees the vehicle after a short wait.
-async function simEnd(run) {
-  delete simRuns[run.id]; await finishTrip(run.id, run.total); // (does nothing if the arrival was already detected by processGps)
-  simFree[run.vehicle_id] = Date.now() + simCfg.wait * 60000; // the vehicle waits before its next trip
-}
-// One second of a simulated trip: moves the vehicle at a random 30-50 km/h, boards and drops walk-ins, ends the trip at the destination.
-async function simStep(run) {
-  if (run.busy || !simRuns[run.id]) return; run.busy = true; // (a run that was stopped is no longer in simRuns)
-  try {
-    const [st] = await q('SELECT status FROM trips WHERE id=?', [run.id]); if (!st || st.status !== 'Ongoing') { delete simRuns[run.id]; return; } // ended by hand
-    run.tick++; if (run.tick % 4 === 1) run.speed = 30 + Math.random() * 20; // a new speed every few seconds
-    run.d = Math.min(run.total, run.d + run.speed * simCfg.mult / 3600);
-    const [lat, lng] = pointAt(run.path, run.cum, run.d); await processGps(run.id, lat, lng, run.route);
-    while (run.plan.length && run.plan[0].at <= run.d) { // a walk-in passenger boards on a random free seat
-      const w = run.plan.shift(), [vh] = await q('SELECT v.capacity FROM trips t JOIN vehicles v ON v.id=t.vehicle_id WHERE t.id=?', [run.id]);
-      const taken = (await q(`SELECT seat_no FROM reservations WHERE trip_id=? AND status IN ('Reserved','Paid','Boarded')`, [run.id])).map(x => x.seat_no), free = [];
-      for (let i = 1; i <= vh.capacity; i++) if (!taken.includes(i)) free.push(i);
-      if (!free.length) continue;
-      const seat = free[Math.floor(Math.random() * free.length)], x = Math.random(), rate = x < 0.7 ? 0 : x < 0.9 ? SET.student_discount / 100 : SET.senior_discount / 100, fare = fareOf(0, rate);
-      try {
-        const ins = await q(`INSERT INTO reservations(trip_id,user_id,seat_no,fare,status,source,disc_rate,board_km) VALUES(?,NULL,?,?,'Boarded','walkin',?,?)`, [run.id, seat, fare, rate, run.d]);
-        await q(`INSERT INTO payments(reservation_id,amount,method,reference,status) VALUES(?,?,'Cash',?,'Paid')`, [ins.insertId, fare, 'CASH-' + ins.insertId]);
-        run.pax.push({ id: ins.insertId, drop: w.drop }); io.to('trip:' + run.id).emit('seats', { tripId: run.id });
-      } catch (e) { if (e.code !== 'ER_DUP_ENTRY') throw e; }
-    }
-    const due = run.pax.filter(p => p.drop <= run.d); run.pax = run.pax.filter(p => p.drop > run.d);
-    for (const p of due) { await settleFare(p.id, { at: run.d, total: run.total }, 'Alighted'); io.to('trip:' + run.id).emit('seats', { tripId: run.id }); } // getting off fixes the fare by distance travelled
-    if (run.d >= run.total) await simEnd(run);
-  } catch (e) { console.error('sim:', e.message); } finally { run.busy = false; }
-}
-let simBusy = false;
-// Runs every second: starts trips whose time has come (one per vehicle) and advances all running simulated trips.
 
-async function simTick() {
-  if (simBusy) return; simBusy = true;
+async function startRun(id) { // the vehicle starts driving its route (from where it last was, if the server was restarted during the trip)
+  const [r] = await q('SELECT r.origin_lat, r.origin_lng, r.dest_lat, r.dest_lng FROM trips t JOIN routes r ON r.id=t.route_id WHERE t.id=?', [id]); if (!r) return;
+  const path = pathOf(r), cum = [0]; for (let i = 1; i < path.length; i++) cum.push(cum[i - 1] + km(path[i - 1][0], path[i - 1][1], path[i][0], path[i][1]));
+  const total = cum[cum.length - 1], [lg] = await q('SELECT lat, lng FROM location_logs WHERE trip_id=? ORDER BY id DESC LIMIT 1', [id]);
+  runs[id] = { id, route: r, path, cum, total, d: lg ? Math.min(total, along(path, lg.lat, lg.lng).km) : 0, speed: 30, target: 40, tick: 0, busy: false };
+}
+
+async function runStep(run) { // one second of driving
+  if (run.busy || !runs[run.id]) return; run.busy = true;
+  try {
+    const [st] = await q('SELECT status FROM trips WHERE id=?', [run.id]); if (!st || st.status !== 'Ongoing') { delete runs[run.id]; return; } // the crew ended it by hand
+    run.tick++; if (run.tick % 5 === 1) run.target = 20 + Math.random() * 40;  // every few seconds the driver aims for a new speed: 20 to 60 km/h
+    run.speed += (run.target - run.speed) * 0.25;                              // and the vehicle speeds up or slows down smoothly towards it
+    run.d = Math.min(run.total, run.d + run.speed * RUN_SPEEDUP / 3600);
+    const [lat, lng] = pointAt(run.path, run.cum, run.d); await processGps(run.id, lat, lng, run.route);
+    if (run.d >= run.total) { delete runs[run.id]; await finishTrip(run.id, run.total); } // arrived (does nothing if processGps already ended the trip)
+  } catch (e) { console.error('run:', e.message); } finally { run.busy = false; }
+}
+
+async function runTick() { // every second: a new day is planned, every trip the crew has started drives on by itself
+  if (runBusy) return; runBusy = true;
   try {
     const day = new Date().toDateString();
-    if (day !== simDay) { simDay = day; await generateToday().catch(e => console.error('plan:', e.message)); } // a new day: new trips, and every vehicle starts where it stopped
-    if (simCfg.on) {
-      const rows = await q(`SELECT t.id, t.vehicle_id, t.route_id, r.origin, r.origin_lat, r.origin_lng, r.dest_lat, r.dest_lng, v.location, (t.depart_time <= CURTIME()) AS due
-        FROM trips t JOIN vehicles v ON v.id=t.vehicle_id JOIN routes r ON r.id=t.route_id
-        WHERE t.trip_date=CURDATE() AND t.status='Scheduled' AND t.on_demand=0 AND v.active=1 AND v.driver_id IS NOT NULL AND t.depart_time >= SUBTIME(CURTIME(), '01:00:00') ORDER BY t.depart_time`);
-      const running = new Set((await q(`SELECT vehicle_id FROM trips WHERE status='Ongoing' AND trip_date=CURDATE()`)).map(x => x.vehicle_id)), seen = new Set();
-      for (const tr of rows) {
-        if (seen.has(tr.vehicle_id)) continue; seen.add(tr.vehicle_id); // only the NEXT departure of each vehicle matters
-        if (simRuns[tr.id] || running.has(tr.vehicle_id) || (simFree[tr.vehicle_id] || 0) > Date.now()) continue; // still on the road, or resting at the end of the trip
-        let back = simBack[tr.vehicle_id];
-        if (back && back.until <= Date.now()) { // it has driven back: now it is at the start of its next trip
-          await q('UPDATE vehicles SET location=? WHERE id=?', [back.to, tr.vehicle_id]); tr.location = back.to; delete simBack[tr.vehicle_id]; back = null; io.emit('trips', {});
-        }
-        if (back) continue; // still driving back
-        if (tr.location && tr.location !== tr.origin) { simBack[tr.vehicle_id] = { to: tr.origin, until: Date.now() + backMs(tr) }; continue; } // it is at the other end: drive back first
-        if (tr.due) { running.add(tr.vehicle_id); await simStart(tr); }
-      }
-    }
-    await Promise.all(Object.values(simRuns).map(simStep));
-  } finally { simBusy = false; }
+    if (day !== runDay) { runDay = day; await generateToday().catch(e => console.error('plan:', e.message)); } // a new day: new trips, and every vehicle starts where it stopped
+    for (const t of await q(`SELECT id FROM trips WHERE status='Ongoing' AND trip_date=CURDATE()`)) if (!runs[t.id]) await startRun(t.id);
+    await Promise.all(Object.values(runs).map(runStep));
+  } catch (e) { console.error('run:', e.message); } finally { runBusy = false; }
 }
-
-// POST /api/trips/:id/simulate: the crew runs (or stops, with {stop:true}) the simulation of ONE OF THEIR trips right now, even when the automatic switch is off. It uses the same engine as the automatic simulation.
-app.post('/api/trips/:id/simulate', crew, wrap(async (req, res) => {
-  const [tr] = await q(`SELECT t.id, t.vehicle_id, t.route_id FROM trips t JOIN vehicles v ON v.id=t.vehicle_id WHERE t.id=? AND ? IN (v.driver_id, v.conductor_id) AND t.status<>'Ended'`, [req.params.id, req.user.id]);
-  if (!tr) return res.status(404).json({ error: 'Trip not found.' });
-  if (req.body && req.body.stop) { delete simRuns[tr.id]; return res.json({ ok: true, running: false }); } // stopping leaves the trip Ongoing; the crew can end it
-  const [other] = await q(`SELECT id FROM trips WHERE vehicle_id=? AND status='Ongoing' AND id<>?`, [tr.vehicle_id, tr.id]);
-  if (other) return res.status(409).json({ error: 'This vehicle already has a trip running.' });
-  const ok = await simStart(tr); res.json({ ok, running: !!simRuns[tr.id] });
-}));
-// GET /api/admin/simulation: Admin: the automatic-simulation settings and today's trips per vehicle (waiting / running / finished).
-app.get('/api/admin/simulation', admin, wrap(async (_, res) => {
-  const rows = await q(`SELECT t.id, t.depart_time, t.status, v.plate, r.origin, r.destination FROM trips t JOIN vehicles v ON v.id=t.vehicle_id JOIN routes r ON r.id=t.route_id WHERE t.trip_date=CURDATE() AND v.active=1 AND t.on_demand=0 ORDER BY v.plate, t.depart_time`);
-  const [rem] = await q(`SELECT COUNT(*) AS n FROM trips WHERE trip_date=CURDATE() AND on_demand=0 AND (status='Ongoing' OR (status='Scheduled' AND depart_time >= SUBTIME(CURTIME(), '01:00:00')))`);
-  const fleet = (await q(`SELECT v.id, v.plate, v.location,
-      (SELECT COUNT(*) FROM trips t WHERE t.vehicle_id=v.id AND t.trip_date=CURDATE() AND t.on_demand=0) AS trips_today,
-      (SELECT COUNT(*) FROM trips t WHERE t.vehicle_id=v.id AND t.trip_date=CURDATE() AND t.on_demand=0 AND t.status='Ended') AS done_today,
-      (SELECT CONCAT(r.origin, ' → ', r.destination) FROM trips t JOIN routes r ON r.id=t.route_id WHERE t.vehicle_id=v.id AND t.status='Ongoing' LIMIT 1) AS running,
-      (SELECT TIME_FORMAT(MIN(t.depart_time), '%H:%i') FROM trips t WHERE t.vehicle_id=v.id AND t.trip_date=CURDATE() AND t.on_demand=0 AND t.status='Scheduled' AND t.depart_time >= SUBTIME(CURTIME(), '01:00:00')) AS next_at
-    FROM vehicles v WHERE v.active=1 ORDER BY v.plate`)).map(v => ({ ...v,
-      state: v.running ? `Running ${v.running}` : simBack[v.id] ? `Driving back to ${simBack[v.id].to}` : (simFree[v.id] || 0) > Date.now() ? 'Resting' : 'Ready' }));
-  res.json({ ...simCfg, timeline: rows.map(r => ({ ...r, auto: !!simRuns[r.id] })), remaining: rem.n, done: rows.length > 0 && rem.n === 0, fleet });
-}));
-
-app.put('/api/admin/simulation', admin, wrap(async (req, res) => {
-  const b = req.body, num = (v, lo, hi, d) => Math.max(lo, Math.min(hi, Number.isFinite(+v) ? Math.round(+v) : d));
-  if (b.on !== undefined) simCfg.on = !!b.on;
-  if (b.mult !== undefined) simCfg.mult = num(b.mult, 1, 50, 10);
-  if (b.wait !== undefined) simCfg.wait = num(b.wait, 0, 30, 1); // minutes a vehicle rests at the end of a trip
-  if (b.walkMin !== undefined && b.walkMax !== undefined) { simCfg.walkMin = num(b.walkMin, 0, 30, 5); simCfg.walkMax = Math.max(simCfg.walkMin, num(b.walkMax, 0, 30, 10)); }
-  res.json(simCfg);
-}));
 
 app.post('/api/admin/replan', admin, wrap(async (_, res) => { // start today's dispatching again (for example after adding vehicles). Trips with bookings or already running are kept.
   const r = await q(`DELETE t FROM trips t WHERE t.trip_date=CURDATE() AND t.status='Scheduled' AND t.on_demand=0 AND NOT EXISTS (SELECT 1 FROM reservations x WHERE x.trip_id=t.id)`);
@@ -1067,5 +985,5 @@ ensureSchema().then(seed).then(ensureTerminals).then(generateToday).then(() => {
   const PORT = +E.PORT || 4000; server.listen(PORT, () => console.log('API + Socket.IO on port ' + PORT)); warmRoads();
   setInterval(() => { expireUnpaid().catch(e => console.error('expire:', e.message)); generateToday().catch(e => console.error('daily trips:', e.message)); }, 30000);
   setInterval(() => q('DELETE FROM audit_log WHERE at < NOW() - INTERVAL 90 DAY').catch(() => {}), 3600000); // keep the security log for 90 days
-  setInterval(() => simTick().catch(e => console.error('sim tick:', e.message)), 1000); // automatic simulation (switched on by the admin) // releases unpaid seats and rolls to a new day
+  setInterval(() => runTick().catch(e => console.error('sim tick:', e.message)), 1000); // automatic simulation (switched on by the admin) // releases unpaid seats and rolls to a new day
 }).catch(e => { console.error('Start-up failed. Is MySQL running and schema.sql imported?', e.message); process.exit(1); });
