@@ -62,7 +62,9 @@ const hit = (q, ...parts) => !q.trim() || parts.join(' ').toLowerCase().includes
 const STEP = 8; // cards shown before "Show more"
 function useMore() { const [n, setN] = useState(STEP); return [n, () => setN(n + STEP), () => setN(STEP)]; } // [how many to show, show more, start over]
 const More = ({ total, n, onMore }) => total > n ? <View style={s.row}><Link t={`Show more (${total - n} left)`} onPress={onMore} /></View> : null;
-
+function useLive(load, ms = 10000) { // refreshes a list by itself: every few seconds, and at once when the server says the trips changed
+  useEffect(() => { const id = setInterval(load, ms); S().on('trips', load); return () => { clearInterval(id); S().off('trips', load); }; }, [load, ms]);
+}
 // A red link that needs two taps, so nothing is deleted by accident.
 function ConfirmLink({ label, onConfirm }) { // two taps, so nothing is deleted by accident
   const [ask, setAsk] = useState(false);
@@ -125,11 +127,12 @@ export default function App() {
 }
 
 // Common layout of every logged-in screen: title, tabs, scrolling area, and a log-out confirmation.
-function Shell({ user, onLogout, tabs, tab, setTab, children }) { // phone-sized column, tabs on top, logout asks first
+function Shell({ user, onLogout, tabs, tab, setTab, back, children }) { // phone-sized column, tabs on top, back button, logout asks first
   const [askOut, setAskOut] = useState(false);
   return (<SafeAreaView style={s.page}><View style={s.frame}>
     <View style={s.top}><View><Text style={s.title}>Student PUV</Text><Text style={s.mut}>{user.name} · {user.role}</Text></View><Link t="Log out" onPress={() => setAskOut(true)} /></View>
     <View style={s.tabs}>{tabs.map(([k, l]) => <TouchableOpacity key={k} style={[s.tab, tab === k && s.tabOn]} onPress={() => setTab(k)}><Text style={tab === k ? s.tabTxtOn : s.tabTxt}>{l}</Text></TouchableOpacity>)}</View>
+    {back !== undefined && <View style={{ minHeight: 34, paddingHorizontal: 16, justifyContent: 'center' }}>{!!back && <Link t="← Back" onPress={back} />}</View>}
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 16, paddingBottom: 40 }}>{children}</ScrollView>
     <Modal transparent animationType="fade" visible={askOut} onRequestClose={() => setAskOut(false)}>
       <View style={s.overlay}><View style={s.dialog}><Text style={s.h}>Log out?</Text><Text style={s.mut}>You will need to sign in again to use the app.</Text>
@@ -140,15 +143,17 @@ function Shell({ user, onLogout, tabs, tab, setTab, children }) { // phone-sized
 // ================= STUDENT =================
 // Student screens: Book a seat (search, seat map) and My trips (pay, ticket, track).
 function Student({ call, user, onLogout }) {
-  const [screen, setScreen] = useState('search'), [route, setRoute] = useState(null), [trip, setTrip] = useState(null), [rsv, setRsv] = useState(null);
-  const open = (k, r) => { setRsv(r); setScreen(k); }, tab = ['search', 'seats'].includes(screen) ? 'search' : 'history';
-  return (<Shell user={user} onLogout={onLogout} tab={tab} setTab={setScreen} tabs={[['search', 'Book a seat'], ['history', 'My trips']]}>
-    {screen === 'search' && <Explore call={call} pick={(r, t) => { setRoute(r); setTrip(t); setScreen('seats'); }} />}
-    {screen === 'seats' && <Seats call={call} route={route} trip={trip} done={r => r ? open('confirm', r) : setScreen('history')} />}
-    {screen === 'confirm' && <Confirm rsv={rsv} open={open} go={setScreen} />}
+  const [screen, setScreen] = useState('search'), [trail, setTrail] = useState([]), [route, setRoute] = useState(null), [trip, setTrip] = useState(null), [rsv, setRsv] = useState(null);
+  const go = (k, replace) => { if (!replace) setTrail(t => [...t.slice(-9), screen]); setScreen(k); }; // forward: remember where we came from (replace = do not remember this screen)
+  const open = (k, r, replace) => { setRsv(r); go(k, replace); }, tab = ['search', 'seats'].includes(screen) ? 'search' : 'history';
+  const back = trail.length ? () => { setScreen(trail[trail.length - 1]); setTrail(trail.slice(0, -1)); } : null;
+  return (<Shell user={user} onLogout={onLogout} tab={tab} setTab={k => { setTrail([]); setScreen(k); }} back={back} tabs={[['search', 'Book a seat'], ['history', 'My trips']]}>
+    {screen === 'search' && <Explore call={call} pick={(r, t) => { setRoute(r); setTrip(t); go('seats'); }} />}
+    {screen === 'seats' && <Seats call={call} route={route} trip={trip} done={r => r ? open('confirm', r, true) : go('history', true)} />}
+    {screen === 'confirm' && <Confirm rsv={rsv} open={open} go={k => go(k, true)} />}
     {screen === 'history' && <History call={call} open={open} />}
     {screen === 'track' && <Track call={call} rsv={rsv} />}
-    {screen === 'pay' && <Pay call={call} rsv={rsv} />}
+    {screen === 'pay' && <Pay call={call} rsv={rsv} onPaid={() => setTrail(['history'])} />}
     {screen === 'ticket' && <Ticket call={call} rsv={rsv} />}
   </Shell>);
 }
@@ -283,6 +288,7 @@ function Confirm({ rsv, open, go }) { // shown right after reserving: reference 
 // "My trips": active reservations first (pay, show ticket, track, cancel), past trips on request.
 function History({ call, open }) { // active reservations first with ONE clear action; past trips are one tap away
   const [d, load] = useLoad(call, '/api/reservations'), [showPast, setShowPast] = useState(false);
+  useLive(load, 10000);
   const label = { Reserved: 'Waiting for payment', Paid: 'Paid. Ready to board', Boarded: 'On board', Alighted: 'Completed', NoShow: 'Missed pickup', Cancelled: 'Cancelled' };
   const live = (d || []).filter(r => ['Reserved', 'Paid', 'Boarded'].includes(r.status)), past = (d || []).filter(r => !live.includes(r));
   const head = r => <><Text style={s.b}>{r.origin} → {r.destination}</Text><Text style={s.mut}>{r.trip_day} {hm(r.depart_time)} · Seat {r.seat_no} · {peso(r.fare)}</Text></>;
@@ -296,18 +302,24 @@ function History({ call, open }) { // active reservations first with ONE clear a
 }
 
 // SANDBOX payment screen (test mode, no real money): choose GCash or QR Ph, then approve or decline.
-function Pay({ call, rsv }) { // SANDBOX gateway: simulated test mode, no real money
+function Pay({ call, rsv, onPaid }) { // SANDBOX gateway (test mode, no real money)
   const [method, setMethod] = useState('GCash'), [pay, setPay] = useState(null), [msg, setMsg] = useState(''), [paid, setPaid] = useState(false);
-  const checkout = () => call('/api/payments/checkout', 'POST', { reservationId: rsv.id, method }).then(p => { setMsg(''); setPay(p); }).catch(e => setMsg(e.message));
-  const result = (ref, r) => call('/api/payments/sandbox/' + ref, 'POST', { result: r })
-    .then(() => { if (r === 'success') setPaid(true); else { setPay(null); setMsg('Payment declined. You can try again.'); } }).catch(e => { setPay(null); setMsg(e.message); });
-  if (paid) return (<><Text style={s.ok}>Payment approved. Here is your e-ticket:</Text><Ticket call={call} rsv={rsv} /></>);
+  useEffect(() => {
+    let alive = true, timer = null; setPay(null); setMsg('');
+    call('/api/payments/checkout', 'POST', { reservationId: rsv.id, method }).then(p => { // the QR code shows as soon as the checkout is ready
+      if (!alive) return; setPay(p);
+      timer = setTimeout(() => call('/api/payments/sandbox/' + p.reference, 'POST', { result: 'success' }).then(() => { if (alive) { setPaid(true); if (onPaid) onPaid(); } }).catch(e => { if (alive) setMsg(e.message); }), 5000); // test mode: the payment is confirmed by itself after 5 seconds
+    }).catch(e => { if (alive) setMsg(e.message); });
+    return () => { alive = false; clearTimeout(timer); };
+  }, [method, rsv.id]);
+  if (paid) return (<><Text style={s.ok}>Payment received. Here is your e-ticket:</Text><Ticket call={call} rsv={rsv} /></>);
   return (<><Text style={s.h}>Pay {peso(rsv.fare)}</Text><Text style={s.mut}>{rsv.origin} → {rsv.destination} · Seat {rsv.seat_no}</Text>
     {!!msg && <Text style={s.err}>{msg}</Text>}
-    {!pay ? <><Pills items={[['GCash', 'GCash'], ['QR Ph', 'QR Ph']]} value={method} onPick={setMethod} /><Btn t={`Continue to ${method} (sandbox)`} onPress={checkout} /></>
-      : <View style={s.card}><Text style={s.b}>Sandbox {pay.method} checkout</Text><Text style={s.mut}>Ref {pay.reference} · {peso(pay.amount)} · test mode, no real money</Text>
-        {pay.qr && <View style={{ alignItems: 'center', marginVertical: 10 }}><Image source={{ uri: pay.qr }} style={{ width: 200, height: 200 }} /></View>}
-        <Btn t="Approve payment" onPress={() => result(pay.reference, 'success')} /><Link danger t="Decline payment" onPress={() => result(pay.reference, 'failed')} /></View>}</>);
+    <Pills items={[['GCash', 'GCash'], ['QR Ph', 'QR Ph']]} value={method} onPick={setMethod} />
+    <View style={s.card}><Text style={s.b}>Scan to pay with {method}</Text>
+      <Text style={s.mut}>{pay ? `Ref ${pay.reference} · ${peso(pay.amount)} · test mode, no real money` : 'Preparing your QR code…'}</Text>
+      <View style={{ alignItems: 'center', justifyContent: 'center', marginVertical: 10, height: 200 }}>{pay && pay.qr ? <Image source={{ uri: pay.qr }} style={{ width: 200, height: 200 }} /> : null}</View>
+      <View style={{ minHeight: 20 }}>{!!pay && !msg && <Text style={s.mut}>Waiting for your payment…</Text>}</View></View></>);
 }
 
 // Shows the QR e-ticket the driver scans when the student boards.
@@ -348,37 +360,30 @@ const PAX = cfg => [['Regular', 0], ['Student', cfg.student_discount / 100], ['S
 
 // Driver/conductor screens (Trip, Seats, Scan tickets). Running a simulation is done by the SERVER (same engine as the automatic simulation); the crew only starts or stops it.
 function Crew({ call, user, onLogout }) {
-  const [trips, load] = useLoad(call, '/api/driver/trips'), [opts] = useLoad(call, '/api/crew/routes'), [activeId, setActiveId] = useState(null), [sharing, setSharing] = useState(null), [err, setErr] = useState(''), [tab, setTab] = useState('trip'), [extra, setExtra] = useState(false);
+  const [trips, load] = useLoad(call, '/api/driver/trips'), [opts] = useLoad(call, '/api/crew/routes'), [activeId, setActiveId] = useState(null), [err, setErr] = useState(''), [tab, setTab] = useState('trip'), [extra, setExtra] = useState(false), [trail, setTrail] = useState([]);
   const active = trips && trips.find(x => x.id === activeId);
-  useEffect(() => { const id = setInterval(load, 5000); S().on('trips', load); return () => { clearInterval(id); S().off('trips', load); }; }, [load]); // keeps the trip list up to date (Running (auto), Finished)
-  useEffect(() => { if (sharing && trips && trips.some(x => x.id === sharing.id && x.status === 'Ended')) setSharing(null); }, [trips, sharing]); // the trip ended at its destination: stop sending the demo GPS
-  useEffect(() => { // demo GPS for a trip the crew started by hand: the vehicle drives along the road while the trip is Ongoing
-    if (!sharing) return;
-    const P = sharing.path && sharing.path.length > 1 ? sharing.path : [[sharing.o_lat, sharing.o_lng], [sharing.d_lat, sharing.d_lng]]; let t = 0;
-    const id = setInterval(() => { t = Math.min(1, t + 0.02); const k = t * (P.length - 1), i = Math.min(Math.floor(k), P.length - 2), f = k - i;
-      S().emit('gps', { tripId: sharing.id, lat: P[i][0] + (P[i + 1][0] - P[i][0]) * f, lng: P[i][1] + (P[i + 1][1] - P[i][1]) * f }); }, 2000);
-    return () => clearInterval(id);
-  }, [sharing]);
-  const openTrip = t => { setActiveId(t.id); if (t.status === 'Ongoing') setSharing(t); setTab('seats'); };
-  const setStatus = (t, status) => call(`/api/trips/${t.id}/status`, 'POST', { status }).then(() => { setErr(''); if (status === 'Ongoing') openTrip({ ...t, status }); else { setSharing(null); setActiveId(null); setTab('trip'); } load(); }).catch(e => setErr(e.message));
-  const simulate = (t, stop) => call(`/api/trips/${t.id}/simulate`, 'POST', stop ? { stop: true } : {}).then(() => { setErr(''); setSharing(null); if (!stop) { setActiveId(t.id); setTab('seats'); } load(); }).catch(e => setErr(e.message)); // start/stop the simulation of this trip on the server
+  const go = k => { if (k !== tab) setTrail(t => [...t.slice(-9), tab]); setTab(k); }; // moving to another tab remembers where we were
+  const back = trail.length ? () => { setTab(trail[trail.length - 1]); setTrail(trail.slice(0, -1)); } : null;
+  useEffect(() => { const id = setInterval(load, 5000); S().on('trips', load); return () => { clearInterval(id); S().off('trips', load); }; }, [load]); // keeps the trip list up to date (Running, Finished)
+  const openTrip = t => { setActiveId(t.id); go('seats'); };
+  const setStatus = (t, status) => call(`/api/trips/${t.id}/status`, 'POST', { status }).then(() => { setErr(''); if (status === 'Ongoing') openTrip({ ...t, status }); else { setActiveId(null); setTab('trip'); setTrail([]); } load(); }).catch(e => setErr(e.message));
   const startNow = o => call('/api/crew/trips', 'POST', { vehicleId: o.vehicle_id, routeId: o.route_id }).then(r => call('/api/driver/trips').then(list => {
     const t = list.find(x => x.id === r.id); load(); setErr(''); setExtra(false); if (t) openTrip(t); })).catch(e => setErr(e.message));
-  return (<Shell user={user} onLogout={onLogout} tab={tab} setTab={setTab} tabs={[['trip', 'Trip'], ['seats', 'Seats'], ['scan', 'Scan tickets']]}>
+  return (<Shell user={user} onLogout={onLogout} tab={tab} setTab={go} back={back} tabs={[['trip', 'Trip'], ['seats', 'Seats'], ['scan', 'Scan tickets']]}>
     {tab === 'trip' ? <>
-      {!!err && <Text style={s.err}>{err}</Text>}{sharing && <Text style={s.ok}>Trip running. Sharing the vehicle location (demo GPS).</Text>}
-      <Text style={s.h}>Today's trips</Text>{trips && !trips.length && <Text style={s.mut}>No trips scheduled for you today.</Text>}
-      {(trips || []).map(t => <View key={t.id} style={s.card}><Text style={s.b}>{hm(t.depart_time)} · {t.origin} → {t.destination}</Text><Text style={s.mut}>{t.status === 'Scheduled' ? 'Not started' : t.status === 'Ongoing' ? (t.auto ? 'Running (auto)' : 'Running') : 'Finished'} · {t.route_km} km</Text>
+      {!!err && <Text style={s.err}>{err}</Text>}
+      <Text style={s.h}>Today's trips</Text><Text style={s.mut}>When you start a trip, the vehicle drives the route by itself and its location is shared with the students.</Text>
+      {trips && !trips.length && <Text style={s.mut}>No trips scheduled for you today.</Text>}
+      {(trips || []).map(t => <View key={t.id} style={s.card}><Text style={s.b}>{hm(t.depart_time)} · {t.origin} → {t.destination}</Text><Text style={s.mut}>{t.status === 'Scheduled' ? 'Not started' : t.status === 'Ongoing' ? 'Running' : 'Finished'} · {t.route_km} km</Text>
         {t.status === 'Scheduled' && <Btn t="Start trip" onPress={() => setStatus(t, 'Ongoing')} />}
         {t.status === 'Ongoing' && <Btn t="Open seats" onPress={() => openTrip(t)} />}
-        {t.status !== 'Ended' && (t.auto ? <Btn ghost t="Stop simulation" onPress={() => simulate(t, true)} /> : <Btn ghost t="Run simulation" onPress={() => simulate(t)} />)}
         {t.status === 'Ongoing' && <View style={s.row}><ConfirmLink label="End trip" onConfirm={() => setStatus(t, 'Ended')} /></View>}</View>)}
       <View style={s.row}><Link t={extra ? 'Close' : 'Start an extra trip now'} onPress={() => setExtra(!extra)} /></View>
       {extra && <>{opts && !opts.length && <Text style={s.mut}>No approved routes for your vehicle yet. Ask the admin to approve one.</Text>}
         {(opts || []).map(o => <View key={o.vehicle_id + '-' + o.route_id} style={s.card}><Text style={s.b}>{o.origin} → {o.destination}</Text><Text style={s.mut}>{o.vehicle_type} · {o.plate}</Text><Btn t="Start now" onPress={() => startNow(o)} /></View>)}</>}</>
     : !active ? <Text style={s.mut}>Start a trip first: go to the Trip tab and tap "Start trip".</Text>
     : <><View style={s.rowBetween}><Text style={s.b}>{hm(active.depart_time)} · {active.origin} → {active.destination}</Text>{active.status === 'Ongoing' && <ConfirmLink label="End trip" onConfirm={() => setStatus(active, 'Ended')} />}</View>
-      {active.auto && <Text style={s.ok}>Simulation running (auto)</Text>}
+      {active.status === 'Ongoing' && <Text style={s.ok}>Trip running. The vehicle's location is shared automatically.</Text>}
       {tab === 'seats' ? <SeatManager key={active.id} call={call} trip={active} /> : <Scan call={call} live={active} />}</>}
   </Shell>);
 }
@@ -439,9 +444,11 @@ function Scan({ call, live }) { // validates QR e-tickets: camera (web or phone)
 // ================= ADMIN =================
 // Admin screens: Overview, Routes, Vehicles, Simulation, Accounts.
 function Admin({ call, user, onLogout }) {
-  const [tab, setTab] = useState('overview');
-  return (<Shell user={user} onLogout={onLogout} tab={tab} setTab={setTab} tabs={[['overview', 'Overview'], ['routes', 'Routes'], ['veh', 'Vehicles'], ['sim', 'Simulation'], ['acct', 'Accounts']]}>
-    {tab === 'overview' ? <Overview call={call} /> : tab === 'routes' ? <Routes call={call} /> : tab === 'acct' ? <Accounts call={call} /> : tab === 'sim' ? <SimulationTab call={call} /> : <Vehicles call={call} />}</Shell>);
+  const [tab, setTab] = useState('overview'), [trail, setTrail] = useState([]);
+  const go = k => { if (k === tab) return; setTrail(t => [...t.slice(-9), tab]); setTab(k); }; // moving to another tab remembers where we were
+  const back = trail.length ? () => { setTab(trail[trail.length - 1]); setTrail(trail.slice(0, -1)); } : null;
+  return (<Shell user={user} onLogout={onLogout} tab={tab} setTab={go} back={back} tabs={[['overview', 'Overview'], ['routes', 'Routes'], ['veh', 'Vehicles'], ['acct', 'Accounts']]}>
+    {tab === 'overview' ? <Overview call={call} /> : tab === 'routes' ? <Routes call={call} /> : tab === 'acct' ? <Accounts call={call} /> : <Vehicles call={call} />}</Shell>);
 }
 // simple bars: one per hour, day or month. The area has a fixed height, so the page never jumps when the period changes.
 function IncomeChart({ data }) { 
@@ -457,8 +464,9 @@ function IncomeChart({ data }) {
 
 // Admin overview: today's numbers and next departures; income and bookings on request.
 function Overview({ call }) { // today at a glance; the money part follows the period chosen
-  const [d] = useLoad(call, '/api/admin/overview'), [bk] = useLoad(call, '/api/admin/reservations'), [more, setMore] = useState(false);
-  const [period, setPeriod] = useState('today'), [inc] = useLoad(call, `/api/admin/income?period=${period}`), [last, setLast] = useState(null);
+  const [d, loadD] = useLoad(call, '/api/admin/overview'), [bk, loadB] = useLoad(call, '/api/admin/reservations'), [more, setMore] = useState(false);
+  const [period, setPeriod] = useState('today'), [inc, loadI] = useLoad(call, `/api/admin/income?period=${period}`), [last, setLast] = useState(null);
+  useLive(loadD, 10000); useLive(loadB, 10000); useLive(loadI, 15000);
   useEffect(() => { if (inc && inc.period === period) setLast(inc); }, [inc, period]); // keep showing the old numbers until the new ones arrive, so nothing flickers
   if (!d) return <Text style={s.mut}>Loading…</Text>;
   const PERIODS = [['today', 'Today'], ['week', 'This week'], ['month', 'This month'], ['year', 'This year']], words = { today: 'today', week: 'in the last 7 days', month: 'this month', year: 'this year' };
@@ -482,29 +490,7 @@ function Overview({ call }) { // today at a glance; the money part follows the p
         <Text style={s.mut}>{r.origin} → {r.destination} · {hm(r.depart_time)} · {peso(r.fare)}</Text></View><Text style={s.mut}>{r.status}{r.pay_status ? ' · paid' : ''}</Text></View>)}</>}</>);
 }
 
-// Admin: switch the automatic simulation on/off, set its speed and walk-ins, and see today's trips per vehicle. (Round trips are made in the Routes tab.)
 
-function SimulationTab({ call }) {
-  const [d, load] = useLoad(call, '/api/admin/simulation'), [msg, setMsg] = useState('');
-  useEffect(() => { const id = setInterval(load, 4000); S().on('trips', load); return () => { clearInterval(id); S().off('trips', load); }; }, [load]);
-  if (!d) return <Text style={s.mut}>Loading…</Text>;
-  const set = body => call('/api/admin/simulation', 'PUT', body).then(load).catch(e => setMsg(e.message));
-  const replan = () => call('/api/admin/replan', 'POST').then(r => { setMsg(`Departures planned again (${r.cleared} unbooked trips were reassigned).`); load(); }).catch(e => setMsg(e.message));
-  const rows = d.timeline || [], plates = [...new Set(rows.map(r => r.plate))], label = r => r.status === 'Ongoing' ? (r.auto ? 'Running (auto)' : 'Running') : r.status === 'Ended' ? 'Finished' : 'Waiting';
-  return (<><Text style={s.h}>Automatic simulation</Text><View style={s.card}>
-    <Text style={s.mut}>When a departure time arrives, the vehicle that is free at the start runs the route by itself, with its driver and random walk-in passengers. At the end it rests, then drives back (or takes the next departure from there). It keeps going until every departure of the day is done, and continues tomorrow from where each vehicle stopped.</Text>
-    <Pills items={[[true, 'On'], [false, 'Off']]} value={d.on} onPick={v => set({ on: v })} />
-    <Text style={s.lbl}>Speed (the vehicle runs 30-50 km/h, sped up)</Text><Pills items={[[5, 'x5'], [10, 'x10'], [20, 'x20']]} value={d.mult} onPick={v => set({ mult: v })} />
-    <Text style={s.lbl}>Rest at the end of a trip</Text><Pills items={[[1, '1 min'], [2, '2 min'], [5, '5 min']]} value={d.wait} onPick={v => set({ wait: v })} />
-    <Text style={s.lbl}>Walk-in passengers per trip</Text><Pills items={[['3-5', '3 to 5'], ['5-10', '5 to 10'], ['10-15', '10 to 15']]} value={`${d.walkMin}-${d.walkMax}`} onPick={v => set({ walkMin: +v.split('-')[0], walkMax: +v.split('-')[1] })} />
-    {d.done ? <Text style={s.ok}>All of today's schedules are done. The simulation continues tomorrow.</Text> : rows.length > 0 && <Text style={s.mut}>{d.remaining} departure{d.remaining === 1 ? '' : 's'} still to run today.</Text>}
-    <View style={s.row}><Link t="Plan today's departures again" onPress={replan} /></View>
-    {!!msg && <Text style={s.err}>{msg}</Text>}</View>
-    <Text style={s.h}>Vehicles now</Text>{!(d.fleet || []).length && <Text style={s.mut}>No vehicles yet.</Text>}
-    {(d.fleet || []).map(v => <View key={v.id} style={s.card}><Text style={s.b}>{v.plate} · {v.state}</Text><Text style={s.mut}>At {v.location || 'its first terminal'} · {v.done_today} of {v.trips_today} trips done{v.next_at ? ` · next departure ${v.next_at}` : ''}</Text></View>)}
-    <Text style={s.h}>Today</Text>{!rows.length && <Text style={s.mut}>No trips scheduled for today.</Text>}
-    {plates.map(p => <View key={p} style={s.card}><Text style={s.b}>{p}</Text>{rows.filter(r => r.plate === p).map(r => <View key={r.id} style={s.item}><Text style={s.mut}>{hm(r.depart_time)} · {r.origin} → {r.destination}</Text><Text style={r.status === 'Ongoing' ? s.ok : s.mut}>{label(r)}</Text></View>)}</View>)}</>);
-}
 // Admin: schedules the outbound AND return trips of one vehicle on one route (round trips) in one step; the return route is added if needed.
 function RoundTrips({ call, done }) {
   const [vs] = useLoad(call, '/api/admin/vehicles'), [routes] = useLoad(call, '/api/routes');
@@ -523,6 +509,7 @@ function RoundTrips({ call, done }) {
 // Admin routes: list, add a route, make round trips, and the fare rules.
 function Routes({ call }) { // routes first: one short card per route; the fare rules are a one-line summary at the bottom
   const [routes, loadR] = useLoad(call, '/api/routes'), [vs, loadV] = useLoad(call, '/api/admin/vehicles'), [adding, setAdding] = useState(false), [rounds, setRounds] = useState(false);
+  useLive(loadR, 15000); useLive(loadV, 15000);
   const [q, setQ] = useState(''), [type, setType] = useState('all'), [n, more, reset] = useMore();
   const all = routePairs(routes), types = [...new Set(all.map(g => g.type))];
   const list = all.filter(g => (type === 'all' || g.type === type) && hit(q, g.a, g.b, g.type));
@@ -579,14 +566,15 @@ function NewTerminal({ call, done }) { // search a place by name, pick the resul
 // One card per back-and-forth route pair (A ⇄ B): fares, add a daily departure in either direction, delete both directions.
 function RouteRow({ call, g, vs, reload }) { // one card per back-and-forth pair: both directions share the same places, distance, fares and vehicles
   const r = g.fwd[0] || g.back[0], dirs = [g.fwd[0], g.back[0]].filter(Boolean);
-  const [open, setOpen] = useState(false), [time, setTime] = useState('07:00'), [dir, setDir] = useState(null), [msg, setMsg] = useState(''), [q, setQ] = useState('');
+  const [open, setOpen] = useState(false), [time, setTime] = useState('07:00'), [dir, setDir] = useState(null), [msg, setMsg] = useState(''), [q, setQ] = useState(''), [gone, setGone] = useState(false);
   const chosen = dir || dirs[0].id, LIMIT = 6;
   const same = vs.filter(v => v.vehicle_type === g.type); // only vehicles of the route's type (the seat map depends on it)
   const onRoute = same.filter(v => g.ids.every(id => v.routes.includes(id)));
   const others = same.filter(v => !onRoute.includes(v) && hit(q, v.plate, v.driver_name));
   const setVehicle = (v, approved) => call(`/api/admin/vehicles/${v.id}/routes`, 'PUT', { routeIds: g.ids, approved }).then(() => { setMsg(`${v.plate} ${approved ? 'added to' : 'removed from'} this route.`); reload(); }).catch(e => setMsg(e.message));
   const addTrip = () => call('/api/admin/trips', 'POST', { routeId: chosen, time }).then(() => { setMsg('Departure added. The system sends the vehicle that is free at the start.'); reload(); }).catch(e => setMsg(e.message));
-  const del = async () => { for (const id of g.ids) await call('/api/admin/routes/' + id, 'DELETE').catch(e => setMsg(e.message)); setMsg('Route removed.'); reload(); }; // deletes (or retires) both directions
+  const del = async () => { let ok = true; for (const id of g.ids) await call('/api/admin/routes/' + id, 'DELETE').catch(e => { ok = false; setMsg(e.message); }); if (ok) setGone(true); reload(); }; // deletes (or retires) both directions; the card vanishes at once
+  if (gone) return null;
   return (<View style={s.card}><View style={s.rowBetween}><View style={{ flex: 1 }}><Text style={s.b}>{g.a} ⇄ {g.b}</Text>
       <Text style={s.mut}>{g.type} · {r.km} km · full fare {peso(r.fare)} (student {peso(r.student_fare)}) · {onRoute.length} vehicle{onRoute.length === 1 ? '' : 's'}</Text></View><Link t={open ? 'Close' : 'Manage'} onPress={() => setOpen(!open)} /></View>
     {open && <View style={{ marginTop: 8 }}>
@@ -607,6 +595,7 @@ function RouteRow({ call, g, vs, reload }) { // one card per back-and-forth pair
 // Admin vehicles: list and add.
 function Vehicles({ call }) { // one short card per vehicle; everything else opens under "Manage"
   const [vs, load] = useLoad(call, '/api/admin/vehicles'), [crew] = useLoad(call, '/api/admin/crew'), [routes] = useLoad(call, '/api/routes'), [adding, setAdding] = useState(false);
+  useLive(load, 15000);
   const [q, setQ] = useState(''), [f, setF] = useState('all'), [n, more, reset] = useMore();
   const all = vs || [], taken = new Set(all.flatMap(v => [v.driver_id, v.conductor_id]).filter(Boolean)); // people already on a vehicle
   const noDriver = all.filter(v => !v.driver_id).length, noRoute = all.filter(v => !v.routes.length).length;
@@ -647,10 +636,11 @@ function CrewPick({ role, current, crew, taken, onPick }) { // shows the current
 }
 // One vehicle card: driver, conductor, approved routes, edit details, remove.
 function VehicleCard({ call, v, crew, taken, routes, reload }) {
-  const [msg, setMsg] = useState(''), [open, setOpen] = useState(false), [type, setType] = useState(v.vehicle_type), [cap, setCap] = useState(String(v.capacity)), [plate, setPlate] = useState(v.plate);
+  const [msg, setMsg] = useState(''), [open, setOpen] = useState(false), [type, setType] = useState(v.vehicle_type), [cap, setCap] = useState(String(v.capacity)), [plate, setPlate] = useState(v.plate), [gone, setGone] = useState(false);
   const run = (path, method, body) => call(path, method, body).then(() => { setMsg(''); reload(); return true; }).catch(e => { setMsg(e.message); return false; });
   const who = id => { const c = crew.find(x => x.id === id); return c ? c.name : 'not assigned'; }, allowed = routePairs(routes).filter(g => g.ids.some(id => v.routes.includes(id))).map(g => `${g.a} ⇄ ${g.b}`);
   const pick = (role, k) => <CrewPick role={role} current={v[k]} crew={crew} taken={taken} onPick={id => run('/api/admin/vehicles/' + v.id, 'PUT', { driver_id: v.driver_id, conductor_id: v.conductor_id, [k]: id })} />;
+  if (gone) return null;
   return (<View style={s.card}><View style={s.rowBetween}><Text style={s.b}>{v.plate} · {v.vehicle_type} · {v.capacity} seats</Text><Link t={open ? 'Close' : 'Manage'} onPress={() => setOpen(!open)} /></View>
     <Text style={s.mut}>Driver: {who(v.driver_id)} · Conductor: {who(v.conductor_id)}</Text>
     <Text style={s.mut}>Runs: {allowed.length ? allowed.slice(0, 2).join(', ') + (allowed.length > 2 ? ` +${allowed.length - 2} more` : '') : 'no route yet (add it from the Routes tab)'}</Text>
@@ -661,13 +651,14 @@ function VehicleCard({ call, v, crew, taken, routes, reload }) {
       <Text style={s.lbl}>Change plate, type or seats</Text><Field autoCapitalize="characters" value={plate} onChangeText={setPlate} /><Pills items={VT.map(x => [x, x])} value={type} onPick={setType} />
       <Pills items={PRESETS[type].map(x => [x, String(x)])} value={+cap} onPick={x => setCap(String(x))} /><Field keyboardType="numeric" value={cap} onChangeText={setCap} />
       <Btn t="Save changes" onPress={() => run(`/api/admin/vehicles/${v.id}/details`, 'PUT', { plate, capacity: cap, vehicle_type: type })} />
-      <View style={s.row}><ConfirmLink label="Remove this vehicle" onConfirm={() => run('/api/admin/vehicles/' + v.id, 'DELETE')} /></View></View>}
+      <View style={s.row}><ConfirmLink label="Remove this vehicle" onConfirm={() => run('/api/admin/vehicles/' + v.id, 'DELETE').then(ok => ok && setGone(true))} /></View></View>}
     {!!msg && <Text style={s.err}>{msg}</Text>}</View>);
 }
 
 // Admin accounts: student discount requests, drivers and conductors (invite, deactivate) and the security log. The admin never sees or sets passwords.
 function Accounts({ call }) { // 1) student discount requests  2) drivers and conductors. The admin never sees, sets or resets a password.
   const cfg = useContext(Cfg), [apps, loadApps] = useLoad(call, '/api/admin/discounts'), [users, load] = useLoad(call, '/api/admin/users'), [msg, setMsg] = useState('');
+  useLive(loadApps, 15000); useLive(load, 15000);
   const [nc, setNc] = useState({ name: '', email: '', role: 'driver' }), [cm, setCm] = useState(''), [adding, setAdding] = useState(false), [old, setOld] = useState(false), [showLog, setShowLog] = useState(false);
   const [cq, setCq] = useState(''), [cr, setCr] = useState('all'), [showOff, setShowOff] = useState(false), [cn, cmore, creset] = useMore();
   const pending = (apps || []).filter(u => u.discount_status === 'pending'), reviewed = (apps || []).filter(u => u.discount_status !== 'pending');
