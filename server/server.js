@@ -149,7 +149,6 @@ async function expireUnpaid() { // frees every seat reserved but not paid within
   [...new Set(rows.map(r => r.trip_id))].forEach(t => io.to('trip:' + t).emit('seats', { tripId: t }));
 }
 // Creates today's trips from the schedules and closes yesterday's, so every day starts with empty seats.
-
 let planning = null; // only one planning run at a time
 function generateToday() { // DAILY RESET + DISPATCH: closes old trips, then gives every departure time of today a trip with the best vehicle
   if (!planning) planning = planDay().finally(() => { planning = null; });
@@ -168,7 +167,7 @@ async function planDay() {
     const mine = (approved.get(v.id) || []).filter(id => routes.has(id)).sort((a, b) => a - b), first = routes.get(mine[0]);
     return [v.id, { id: v.id, hasDriver: !!v.driver_id, ok: new Set(mine), loc: v.day_loc || (first ? first.origin : null), free: 0, count: 0 }]; // loc = where it is; free = minute of the day when it is ready again
   }));
-  const speed = Math.max(1, simCfg.on ? simCfg.mult : 1), rest = simCfg.on ? simCfg.wait : 10; // minutes of rest at the end of a trip
+  const speed = RUN_SPEEDUP, rest = 1;
   const dur = r => Math.max(1, routeKm(r) / SPEED_KMH * 60 / speed); // minutes one trip takes
   const mins = t => { const [h, m] = String(t).split(':'); return +h * 60 + +m; };
   const events = [ // the trips that already exist today (their vehicle is fixed) and the new departure times, in order of time
@@ -194,6 +193,7 @@ async function planDay() {
   for (const m of made) await q('INSERT IGNORE INTO trips(schedule_id,route_id,vehicle_id,depart_time,trip_date) VALUES(?,?,?,?,CURDATE())', m);
   if (made.length) io.emit('trips', {});
 }
+
 
 // Creates the login token (valid 12 hours) and the small user record the app keeps.
 const sign = u => ({ token: jwt.sign({ id: u.id, role: u.role, name: u.name }, SECRET, { algorithm: 'HS256', expiresIn: '12h' }), user: { id: u.id, name: u.name, role: u.role } });
@@ -465,8 +465,8 @@ app.post('/api/payments/checkout', auth('student'), wrap(async (req, res) => {
   const reference = 'SBX-' + crypto.randomBytes(5).toString('hex').toUpperCase();
   await q(`INSERT INTO payments(reservation_id,amount,method,reference,status) VALUES(?,?,?,?,'Pending')
     ON DUPLICATE KEY UPDATE amount=VALUES(amount), method=VALUES(method), reference=VALUES(reference), status='Pending'`, [r.id, r.fare, method, reference]);
-  const qr = method === 'QR Ph' ? await QRCode.toDataURL(`PUV-SANDBOX|${reference}|${r.fare}`, { width: 260, margin: 1 }) : null; // sandbox QR Ph code
-  res.json({ reference, amount: r.fare, method, qr });
+    const qr = await QRCode.toDataURL(`PUV-SANDBOX|${reference}|${r.fare}`, { width: 260, margin: 1 }); // sandbox payment QR code, shown for every method
+    res.json({ reference, amount: r.fare, method, qr });
 }));
 // POST /api/payments/sandbox/:ref: Stands in for the payment gateway's result: marks the payment paid or failed. A real gateway would call this from its own server with a signed message.
 app.post('/api/payments/sandbox/:ref', auth('student'), wrap(async (req, res) => { // stands in for the gateway's result callback
