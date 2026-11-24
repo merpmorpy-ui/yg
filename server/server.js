@@ -168,7 +168,8 @@ async function planDay() {
     const mine = (approved.get(v.id) || []).filter(id => routes.has(id)).sort((a, b) => a - b), first = routes.get(mine[0]);
     return [v.id, { id: v.id, hasDriver: !!v.driver_id, ok: new Set(mine), loc: v.day_loc || (first ? first.origin : null), free: 0, count: 0 }]; // loc = where it is; free = minute of the day when it is ready again
   }));
-  const speed = RUN_SPEEDUP, rest = 1; // how fast a trip runs in the demo, and minutes of rest at the end of a trip  const dur = r => Math.max(1, routeKm(r) / SPEED_KMH * 60 / speed); // minutes one trip takes
+  const speed = Math.max(1, simCfg.on ? simCfg.mult : 1), rest = simCfg.on ? simCfg.wait : 10; // minutes of rest at the end of a trip
+  const dur = r => Math.max(1, routeKm(r) / SPEED_KMH * 60 / speed); // minutes one trip takes
   const mins = t => { const [h, m] = String(t).split(':'); return +h * 60 + +m; };
   const events = [ // the trips that already exist today (their vehicle is fixed) and the new departure times, in order of time
     ...(await q('SELECT vehicle_id, route_id, depart_time FROM trips WHERE trip_date=CURDATE()')).map(t => ({ min: mins(t.depart_time), route: routes.get(t.route_id), v: t.vehicle_id })),
