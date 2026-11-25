@@ -97,7 +97,7 @@ const VTYPES = ['Jeepney', 'UV Express', 'Bus']; // the seat map in the app is d
 const HOLD_SEC = 600; // an unpaid ("Reserved") seat is held for 10 minutes, then released
 // ONE place for the fare rules (Admin > Settings). Stored in the `settings` table, cached here, and sent to every app screen. Nothing else in the code holds a copy.
 // Default fare rules, used the first time the server starts. The admin can change them later (they are stored in the settings table).
-const SET_DEFAULT = { student_discount: 20, senior_discount: 20, min_fare: 10, base_km: 4, per_km: 2, rounding: 'ceil' }; // percent, percent, pesos (minimum fare), km it covers, pesos per extra km, ceil | nearest | none
+const SET_DEFAULT = { student_discount: 20, senior_discount: 20, min_fare: 10, base_km: 4, per_km: 2, rounding: 'ceil', reminder_min: 10 }; // percent, percent, pesos (minimum fare), km it covers, pesos per extra km, ceil | nearest | none
 // SET = the fare rules currently in force (kept in memory and in the settings table).
 const SET = { ...SET_DEFAULT };
 // Applies the admin's rounding rule to a fare.
@@ -328,7 +328,7 @@ app.get('/api/routes/:id/trips', auth(), wrap(async (req, res) => { await expire
 // GET /api/trips/:id/seats: Returns a trip's seat count, vehicle type and which seats are taken (used to draw the seat map).
 app.get('/api/trips/:id/seats', auth(), wrap(async (req, res) => {
   await expireUnpaid();
-  const [t] = await q('SELECT v.capacity, v.vehicle_type FROM trips t JOIN vehicles v ON v.id=t.vehicle_id WHERE t.id=?', [req.params.id]);
+  const [t] = await q(`SELECT t.status, (t.depart_time <= CURTIME()) AS late, v.capacity, r.origin_lat, r.origin_lng, r.dest_lat, r.dest_lng FROM trips t JOIN vehicles v ON v.id=t.vehicle_id JOIN routes r ON r.id=t.route_id WHERE t.id=? AND t.trip_date=CURDATE()`, [tripId]);
   const taken = (await q(`SELECT seat_no FROM reservations WHERE trip_id=? AND status IN ('Reserved','Paid','Boarded')`, [req.params.id])).map(r => r.seat_no);
   res.json({ capacity: t.capacity, type: t.vehicle_type, taken });
 }));
@@ -342,8 +342,8 @@ app.post('/api/reservations', auth('student'), wrap(async (req, res) => {
   const [held] = await q(`SELECT COUNT(*) AS n FROM reservations WHERE user_id=? AND status='Reserved'`, [req.user.id]);
   if (held.n >= MAX_HELD) return res.status(429).json({ error: `You already hold ${MAX_HELD} unpaid seats. Pay for or cancel one first.` }); // A06: no seat hoarding
   const rate = await rateOf(req.user.id); // only an approved student gets the discount
-  const [t] = await q(`SELECT t.status, v.capacity, r.origin_lat, r.origin_lng, r.dest_lat, r.dest_lng FROM trips t JOIN vehicles v ON v.id=t.vehicle_id JOIN routes r ON r.id=t.route_id WHERE t.id=? AND t.trip_date=CURDATE()`, [tripId]);
-  if (t.status === 'Scheduled' && t.late) return res.status(400).json({ error: 'This departure time has already passed. Please choose a later trip.' }); // a trip that has not left yet but whose time is up cannot be booked
+  const [t] = await q(`SELECT t.status, (t.depart_time <= CURTIME()) AS late, v.capacity, r.origin_lat, r.origin_lng, r.dest_lat, r.dest_lng FROM trips t JOIN vehicles v ON v.id=t.vehicle_id JOIN routes r ON r.id=t.route_id WHERE t.id=? AND t.trip_date=CURDATE()`, [tripId]);
+  if (t.late) return res.status(400).json({ error: 'This departure time has already passed. Please choose a later trip.' }); 
   if (!(seat >= 1 && seat <= t.capacity)) return res.status(400).json({ error: 'Invalid seat.' });
   let fare = fareOf(routeKm(t), rate), pk = null;
   if (pickup) { // PICKUP reservation: the student boards along the road, so the fare covers only pickup point -> destination. Everything is re-checked here, never trusted from the phone.
@@ -375,7 +375,19 @@ app.delete('/api/reservations/:id', auth('student'), wrap(async (req, res) => {
   await q(`UPDATE reservations SET status='Cancelled', cancel_reason='user', cancelled_at=NOW() WHERE id=?`, [req.params.id]);
   io.to('trip:' + r.trip_id).emit('seats', { tripId: r.trip_id }); res.json({ ok: true });
 }));
-
+//reminder: GET /api/reminders: Lists the logged-in student's own reservations that are due soon or already left, with time left to pay, driver and plate.
+app.get('/api/reminders', auth('student'), wrap(async (req, res) => {
+  await expireUnpaid();
+  const rows = await q(`SELECT r.id, r.seat_no, t.status AS trip_status, TIME_FORMAT(t.depart_time, '%H:%i') AS at, TIMESTAMPDIFF(SECOND, NOW(), TIMESTAMP(t.trip_date, t.depart_time)) AS secs, o.origin, o.destination, v.plate
+    FROM reservations r JOIN trips t ON t.id=r.trip_id JOIN routes o ON o.id=t.route_id JOIN vehicles v ON v.id=t.vehicle_id
+    WHERE r.user_id=? AND r.status='Paid' AND t.trip_date=CURDATE() AND t.status IN ('Scheduled','Ongoing') ORDER BY t.depart_time`, [req.user.id]);
+  const lead = SET.reminder_min * 60, items = [];
+  for (const x of rows) {
+    const state = x.trip_status === 'Ongoing' ? 'left' : x.secs <= 0 ? (x.secs > -1800 ? 'due' : null) : x.secs <= lead ? 'soon' : null; // 'due' is shown for 30 minutes at most
+    if (state) items.push({ id: x.id, state, mins: Math.max(1, Math.ceil(x.secs / 60)), at: x.at, origin: x.origin, destination: x.destination, plate: x.plate, seat_no: x.seat_no });
+  }
+  res.json({ items, upcoming: rows.length });
+}));
 // Driver: own trips and trip status (Start / End Trip)
 // GET /api/driver/trips: Lists today's trips of the logged-in driver/conductor's vehicle, with the route path and whether a trip runs automatically.
 app.get('/api/driver/trips', crew, wrap(async (req, res) => res.json((await q(
@@ -674,12 +686,13 @@ async function removeWhere(col, table, id) { // never booked: erase completely. 
 }
 // PUT /api/admin/settings: Admin: saves the fare rules after checking every value, and pushes them to all open screens.
 app.put('/api/admin/settings', admin, wrap(async (req, res) => {
-  const b = req.body, sd = +b.student_discount, pd = +b.senior_discount, mf = +b.min_fare, bk = +b.base_km, pk = +b.per_km;
+  const b = req.body, sd = +b.student_discount, pd = +b.senior_discount, mf = +b.min_fare, bk = +b.base_km, pk = +b.per_km, rm = b.reminder_min === undefined ? SET.reminder_min : +b.reminder_min;
   if (![sd, pd].every(x => Number.isFinite(x) && x >= 0 && x <= 100) || b.student_discount === '' || b.senior_discount === '') return res.status(400).json({ error: 'Discounts must be between 0 and 100 percent.' });
   if (!Number.isFinite(mf) || mf < 0 || mf > 1000 || b.min_fare === '') return res.status(400).json({ error: 'Minimum fare must be between 0 and 1000 pesos.' });
   if (![bk, pk].every(x => Number.isFinite(x) && x >= 0 && x <= 100) || b.base_km === '' || b.per_km === '') return res.status(400).json({ error: 'Kilometres and the rate per kilometre must be between 0 and 100.' });
   if (!['ceil', 'nearest', 'none'].includes(b.rounding)) return res.status(400).json({ error: 'Pick a rounding rule.' });
-  const next = { student_discount: Math.round(sd * 100) / 100, senior_discount: Math.round(pd * 100) / 100, min_fare: Math.round(mf * 100) / 100, base_km: Math.round(bk * 100) / 100, per_km: Math.round(pk * 100) / 100, rounding: b.rounding };
+  if (!Number.isInteger(rm) || rm < 1 || rm > 60) return res.status(400).json({ error: 'The reminder time must be a whole number of minutes from 1 to 60.' });
+  const next = { student_discount: Math.round(sd * 100) / 100, senior_discount: Math.round(pd * 100) / 100, min_fare: Math.round(mf * 100) / 100, base_km: Math.round(bk * 100) / 100, per_km: Math.round(pk * 100) / 100, rounding: b.rounding, reminder_min: rm };
   for (const [k, v] of Object.entries(next)) await q('INSERT INTO settings(k,v) VALUES(?,?) ON DUPLICATE KEY UPDATE v=VALUES(v)', [k, String(v)]);
   Object.assign(SET, next); io.emit('settings', SET); io.emit('trips', {}); res.json(SET); // open student and crew screens pick the new values up immediately
 }));
