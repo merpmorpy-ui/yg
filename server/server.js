@@ -158,6 +158,7 @@ function generateToday() { // DAILY RESET + DISPATCH: closes old trips, then giv
 const cmpKey = (a, b) => { for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] - b[i]; return 0; };
 async function planDay() {
   await q(`UPDATE trips SET status='Ended' WHERE trip_date < CURDATE() AND status<>'Ended'`); // also un-sticks a vehicle whose crew forgot to end yesterday's trip
+  await closeUnboarded();
   await q(`UPDATE vehicles SET day_loc=location, day_date=CURDATE() WHERE day_date IS NULL OR day_date < CURDATE()`); // a new day: every vehicle starts where it stopped yesterday
   const slots = await q(`SELECT s.id AS schedule_id, s.route_id, s.depart_time, TIME_TO_SEC(s.depart_time) AS sec FROM schedules s
     WHERE s.active=1 AND NOT EXISTS (SELECT 1 FROM trips t WHERE t.schedule_id=s.id AND t.trip_date=CURDATE())`); // departure times that have no trip yet today
@@ -328,7 +329,8 @@ app.get('/api/routes/:id/trips', auth(), wrap(async (req, res) => { await expire
 // GET /api/trips/:id/seats: Returns a trip's seat count, vehicle type and which seats are taken (used to draw the seat map).
 app.get('/api/trips/:id/seats', auth(), wrap(async (req, res) => {
   await expireUnpaid();
-  const [t] = await q(`SELECT t.status, (t.depart_time <= CURTIME()) AS late, v.capacity, r.origin_lat, r.origin_lng, r.dest_lat, r.dest_lng FROM trips t JOIN vehicles v ON v.id=t.vehicle_id JOIN routes r ON r.id=t.route_id WHERE t.id=? AND t.trip_date=CURDATE()`, [tripId]);
+  const [t] = await q('SELECT v.capacity, v.vehicle_type FROM trips t JOIN vehicles v ON v.id=t.vehicle_id WHERE t.id=? AND t.trip_date=CURDATE()', [req.params.id]);
+  if (!t) return res.status(404).json({ error: 'Trip not found.' });
   const taken = (await q(`SELECT seat_no FROM reservations WHERE trip_id=? AND status IN ('Reserved','Paid','Boarded')`, [req.params.id])).map(r => r.seat_no);
   res.json({ capacity: t.capacity, type: t.vehicle_type, taken });
 }));
@@ -343,6 +345,7 @@ app.post('/api/reservations', auth('student'), wrap(async (req, res) => {
   if (held.n >= MAX_HELD) return res.status(429).json({ error: `You already hold ${MAX_HELD} unpaid seats. Pay for or cancel one first.` }); // A06: no seat hoarding
   const rate = await rateOf(req.user.id); // only an approved student gets the discount
   const [t] = await q(`SELECT t.status, (t.depart_time <= CURTIME()) AS late, v.capacity, r.origin_lat, r.origin_lng, r.dest_lat, r.dest_lng FROM trips t JOIN vehicles v ON v.id=t.vehicle_id JOIN routes r ON r.id=t.route_id WHERE t.id=? AND t.trip_date=CURDATE()`, [tripId]);
+  if (!t || t.status === 'Ended') return res.status(400).json({ error: 'This trip is no longer available. Please choose another.' });  
   if (t.late) return res.status(400).json({ error: 'This departure time has already passed. Please choose a later trip.' }); 
   if (!(seat >= 1 && seat <= t.capacity)) return res.status(400).json({ error: 'Invalid seat.' });
   let fare = fareOf(routeKm(t), rate), pk = null;
@@ -365,7 +368,7 @@ app.post('/api/reservations', auth('student'), wrap(async (req, res) => {
 }));
 // GET /api/reservations: Lists the logged-in student's own reservations (with time left to pay, driver and plate).
 app.get('/api/reservations', auth('student'), wrap(async (req, res) => { await expireUnpaid(); res.json(await q(
-  `SELECT r.id, r.trip_id, r.seat_no, r.fare, r.status, r.pickup_km, r.cancel_reason, DATE_FORMAT(t.trip_date,'%b %e') AS trip_day,
+  `SELECT r.id, r.trip_id, r.seat_no, r.fare, r.status, r.pickup_km, r.cancel_reason, (SELECT status FROM payments WHERE reservation_id=r.id) AS pay_status, DATE_FORMAT(t.trip_date,'%b %e') AS trip_day,
     IF(r.status='Reserved', GREATEST(0, ${HOLD_SEC} - TIMESTAMPDIFF(SECOND, r.created_at, NOW())), NULL) AS seconds_left, t.depart_time, t.status AS trip_status, o.origin, o.destination, v.plate, dr.name AS driver_name
    FROM reservations r JOIN trips t ON t.id=r.trip_id JOIN routes o ON o.id=t.route_id JOIN vehicles v ON v.id=t.vehicle_id LEFT JOIN users dr ON dr.id=v.driver_id WHERE r.user_id=? ORDER BY r.id DESC`, [req.user.id])); }));
 // DELETE /api/reservations/:id: A student cancels their own unpaid reservation, which frees the seat.
@@ -395,17 +398,21 @@ app.get('/api/driver/trips', crew, wrap(async (req, res) => res.json((await q(
    FROM trips t JOIN vehicles v ON v.id=t.vehicle_id JOIN routes r ON r.id=t.route_id WHERE ? IN (v.driver_id, v.conductor_id) AND t.trip_date=CURDATE() AND (t.on_demand=0 OR t.status<>'Ended') ORDER BY t.depart_time`, [req.user.id])).map(t => { const path = roads[rk(t.o_lat, t.o_lng, t.d_lat, t.d_lng)] || null; return { ...t, path, route_km: +(path ? pathKm(path) : km(t.o_lat, t.o_lng, t.d_lat, t.d_lng)).toFixed(1) }; }))));
 // POST /api/trips/:id/status: The crew starts or ends a trip. Ending a trip fixes the fare of everyone still on board by the distance travelled.
 app.post('/api/trips/:id/status', crew, wrap(async (req, res) => {
-  if (!['Ongoing', 'Ended'].includes(req.body.status)) return res.status(400).json({ error: 'Bad status.' });
-  if (req.body.status === 'Ongoing') { const [b] = await q(`SELECT o.id FROM trips t JOIN trips o ON o.vehicle_id=t.vehicle_id AND o.status='Ongoing' AND o.id<>t.id WHERE t.id=?`, [req.params.id]);
+  const { status } = req.body;
+  if (!['Ongoing', 'Ended'].includes(status)) return res.status(400).json({ error: 'Bad status.' });
+  if (status === 'Ongoing') { const [b] = await q(`SELECT o.id FROM trips t JOIN trips o ON o.vehicle_id=t.vehicle_id AND o.status='Ongoing' AND o.id<>t.id WHERE t.id=?`, [req.params.id]);
     if (b) return res.status(409).json({ error: 'This vehicle already has a trip in progress. End it first.' }); }
-  const [was] = await q('SELECT status FROM trips WHERE id=?', [req.params.id]); // NEW: what the trip was before, so only a RUNNING trip moves the vehicle
-  const r = await q('UPDATE trips t JOIN vehicles v ON v.id=t.vehicle_id SET t.status=? WHERE t.id=? AND ? IN (v.driver_id, v.conductor_id)', [req.body.status, req.params.id, req.user.id]);
-  if (!r.affectedRows) return res.status(404).json({ error: 'Trip not found.' });
-  if (req.body.status === 'Ended') {
-    if (was && was.status === 'Ongoing') { const [tv] = await q('SELECT t.vehicle_id, r.destination FROM trips t JOIN routes r ON r.id=t.route_id WHERE t.id=?', [req.params.id]); if (tv) await q('UPDATE vehicles SET location=? WHERE id=?', [tv.destination, tv.vehicle_id]); } // NEW: same as finishTrip(): the vehicle is now at the destination, and stays there overnight
-    const pos = await posOf(req.params.id); for (const p of await q(`SELECT id FROM reservations WHERE trip_id=? AND status='Boarded'`, [req.params.id])) await settleFare(p.id, { at: pos.total, total: pos.total }, 'Alighted'); // anyone still on board rode to the end of the route
+  const from = status === 'Ongoing' ? 'Scheduled' : 'Ongoing'; // only today's trips: Scheduled -> Ongoing -> Ended
+  const r = await q('UPDATE trips t JOIN vehicles v ON v.id=t.vehicle_id SET t.status=? WHERE t.id=? AND t.status=? AND t.trip_date=CURDATE() AND ? IN (v.driver_id, v.conductor_id)', [status, req.params.id, from, req.user.id]);
+  if (!r.affectedRows) return res.status(409).json({ error: 'This trip cannot be changed to that status.' });
+  if (status === 'Ended') {
+    const [tv] = await q('SELECT t.vehicle_id, r.destination FROM trips t JOIN routes r ON r.id=t.route_id WHERE t.id=?', [req.params.id]);
+    if (tv) await q('UPDATE vehicles SET location=? WHERE id=?', [tv.destination, tv.vehicle_id]); // the vehicle is now at the destination
+    const pos = await posOf(req.params.id);
+    for (const p of await q(`SELECT id FROM reservations WHERE trip_id=? AND status='Boarded'`, [req.params.id])) await settleFare(p.id, { at: pos.total, total: pos.total }, 'Alighted');
+    await closeUnboarded();
   }
-  io.to('trip:' + req.params.id).emit('tripStatus', { tripId: +req.params.id, status: req.body.status }); io.emit('trips', {}); res.json({ ok: true });
+  io.to('trip:' + req.params.id).emit('tripStatus', { tripId: +req.params.id, status }); io.emit('trips', {}); res.json({ ok: true });
 }));
 
 // 5.0 Real-time tracking: driver pushes GPS, server logs it, computes ETA, broadcasts to the trip room
@@ -515,12 +522,21 @@ async function settleFare(id, pos, status) {
   await q(`UPDATE payments SET refund=GREATEST(0, amount - ?), amount=LEAST(amount, ?) WHERE reservation_id=? AND method<>'Cash' AND status='Paid'`, [fare, fare, id]);
   return fare;
 }
+// Closes paid seats that were never boarded on trips that have ended.
+async function closeUnboarded() {
+  await q(`UPDATE payments p JOIN reservations x ON x.id=p.reservation_id JOIN trips t ON t.id=x.trip_id
+    SET p.status='Refund due' WHERE t.status='Ended' AND x.status='Paid' AND p.status='Paid'`);
+  await q(`UPDATE reservations x JOIN trips t ON t.id=x.trip_id
+    SET x.status='NoShow', x.cancel_reason='noshow', x.cancelled_at=NOW() WHERE t.status='Ended' AND x.status='Paid'`);
+}
+
 // Ends a trip at its destination: marks it Ended, fixes the fare of everyone still on board (they rode to the end) and tells every screen. Does nothing if the trip is not Ongoing.
 async function finishTrip(tripId, total) {
   const u = await q(`UPDATE trips SET status='Ended' WHERE id=? AND status='Ongoing'`, [tripId]); if (!u.affectedRows) return false;
   const [tv] = await q('SELECT t.vehicle_id, r.destination FROM trips t JOIN routes r ON r.id=t.route_id WHERE t.id=?', [tripId]);
   if (tv) await q('UPDATE vehicles SET location=? WHERE id=?', [tv.destination, tv.vehicle_id]); // it is now at the destination, and stays there overnight
   for (const p of await q(`SELECT id FROM reservations WHERE trip_id=? AND status='Boarded'`, [tripId])) await settleFare(p.id, { at: total, total }, 'Alighted');
+  await closeUnboarded();
   delete last[tripId];
   io.to('trip:' + tripId).emit('tripStatus', { tripId, status: 'Ended' }); io.to('trip:' + tripId).emit('seats', { tripId }); io.emit('trips', {});
   return true;

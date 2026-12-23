@@ -204,6 +204,7 @@ function Explore({ call, pick }) { // 1) where to  2) choose the vehicle  3) dep
   const passed = mine.length > 0 && !t; // every time of this vehicle has passed
   return (<><Text style={s.h}>Where are you going?</Text>
     <Pills items={sorted.map(x => [x.id, `${x.origin} → ${x.destination} · ${x.vehicle_type}`])} value={r.id} onPick={id => { setSelId(id); setVehId(null); setSlotId(null); }} />
+    <DiscountCard call={call} />
     <View style={s.card}><Text style={s.b}>Choose your vehicle</Text>
       {!vehs.length && <Text style={s.mut}>No vehicle is scheduled on this route today.</Text>}
       <Pills items={vehs.map(x => [x.vehicle_id, `${x.plate} · ${x.vehicle_type}`])} value={veh ? veh.vehicle_id : null} onPick={id => { setVehId(id); setSlotId(null); }} />
@@ -215,7 +216,7 @@ function Explore({ call, pick }) { // 1) where to  2) choose the vehicle  3) dep
         {passed && <Text style={s.err}>All departure times of this vehicle have passed today.</Text>}
         {!!mine.some(closed) && !passed && <Text style={s.mut}>Grey times have already passed.</Text>}
         {t && <Text style={left ? s.ok : s.err}>{left ? `${left} of ${t.capacity} seats left` : 'Full'}</Text>}
-        {t && buses[t.id] && <Text style={s.b}>This vehicle arrives in about {buses[t.id].etaMin} min</Text>}
+        {t && buses[t.id] && <Text style={s.b}>Reaches {r.destination} in about {buses[t.id].etaMin} min</Text>}
       </View>
       <View style={[s.rowBetween, { marginTop: 12 }]}><View><Text style={s.mut}>You pay</Text><Text style={s.fare}>{peso(r.discount ? r.my_fare : r.fare)}</Text></View><Text style={s.mut}>{r.vehicle_type} · {r.km} km</Text></View>
       <View style={{ minHeight: 36 }}><Text style={s.mut}>Regular {peso(r.fare)} · Student {peso(r.student_fare)}{r.discount ? ' · discount applied' : ''}. The final fare follows the distance you travel.</Text></View>
@@ -223,7 +224,7 @@ function Explore({ call, pick }) { // 1) where to  2) choose the vehicle  3) dep
     {busList.length > 0 && !showMap && <ProgressLine route={r} buses={busList} />}
     {Platform.OS === 'web' && <View style={s.row}><Link t={showMap ? 'Hide map' : 'Show route map'} onPress={() => setShowMap(!showMap)} /></View>}
     {showMap && Platform.OS === 'web' && <RouteMap route={r} buses={busList} />}
-    <DiscountCard call={call} /></>);
+    </>);
 }
 
 // Student discount box: apply with school and student ID (the admin approves) or see the status.
@@ -296,10 +297,11 @@ function Seats({ call, route, trip, done }) { // seat vacancy updates live when 
   if (!d) return <Text style={s.mut}>Loading…</Text>;
   const reserve = () => call('/api/reservations', 'POST', { tripId: trip.id, seat }).then(() => call('/api/reservations').then(list => done(list.find(x => x.trip_id === trip.id && x.seat_no === seat && x.status === 'Reserved')))).catch(e => { setMsg(e.message); setSeat(null); load(); });
   return (<><Text style={s.h}>Pick a seat · {hm(trip.depart_time)}</Text>
+    <Text style={s.b}>{route.origin} → {route.destination} · {trip.plate}</Text>
     <Text style={s.mut}>Estimated fare {peso(route.my_fare)} · {d.type} · pay within 10 minutes or the seat is released.</Text>
     {!!msg && <Text style={s.err}>{msg}</Text>}
     <SeatMap type={d.type} capacity={d.capacity} onTap={n => { if (!d.taken.includes(n)) setSeat(n); }} look={n => d.taken.includes(n) ? [s.taken, C.mute] : seat === n ? [s.pick, '#fff'] : [null, C.ink]} />
-    <View style={s.row}><Text style={s.mut}>□ free</Text><Text style={s.mut}>▩ taken</Text><Text style={s.b}>■ your seat</Text></View>
+    <View style={s.row}>{[['Free', null], ['Taken', s.taken], ['Your seat', s.pick]].map(([label, look]) => <View key={label} style={{ flexDirection: 'row', alignItems: 'center', marginRight: 12 }}><View style={[s.seat, look, { width: 18, height: 18, marginRight: 6 }]} /><Text style={s.mut}>{label}</Text></View>)}</View>
     {seat && <Text style={[s.b, { marginTop: 8 }]}>Seat {seat}: {seatInfo(d.type, d.capacity, seat)}</Text>}
     <Btn off={!seat} t={seat ? `Reserve seat ${seat} · ${peso(route.my_fare)}` : 'Select a seat'} onPress={reserve} /></>);
 }
@@ -318,15 +320,15 @@ function Confirm({ rsv, open, go }) { // shown right after reserving: reference 
 function History({ call, open }) { // active reservations first with ONE clear action; past trips are one tap away
   const [d, load] = useLoad(call, '/api/reservations'), [showPast, setShowPast] = useState(false);
   useLive(load, 10000);
-  const label = { Reserved: 'Waiting for payment', Paid: 'Paid. Ready to board', Boarded: 'On board', Alighted: 'Completed', NoShow: 'Missed pickup', Cancelled: 'Cancelled' };
+  const label = { Reserved: 'Waiting for payment', Paid: 'Paid. Ready to board', Boarded: 'On board', Alighted: 'Completed', NoShow: 'Missed trip', Cancelled: 'Cancelled' };
   const live = (d || []).filter(r => ['Reserved', 'Paid', 'Boarded'].includes(r.status) && r.trip_status !== 'Ended'), past = (d || []).filter(r => !live.includes(r)); // a trip that has ended is never "current"
-  const pastLabel = r => r.status === 'Cancelled' && r.cancel_reason === 'expired' ? 'Expired (not paid in 10 minutes)' : ['Reserved', 'Paid'].includes(r.status) ? 'Trip ended without boarding' : r.status === 'Boarded' ? 'Trip ended' : label[r.status];
+  const pastLabel = r => (r.status === 'Cancelled' && r.cancel_reason === 'expired' ? 'Expired (not paid in 10 minutes)' : ['Reserved', 'Paid'].includes(r.status) ? 'Trip ended without boarding' : r.status === 'Boarded' ? 'Trip ended' : label[r.status]) + (r.pay_status === 'Refund due' ? ' · Refund due' : '');
   const head = r => <><Text style={s.b}>{r.origin} → {r.destination}</Text><Text style={s.mut}>{r.trip_day} {hm(r.depart_time)} · Seat {r.seat_no} · {peso(r.fare)}</Text></>;
   return (<><Text style={s.h}>My trips</Text>{d && !d.length && <Text style={s.mut}>No reservations yet. Tap "Book a seat" to start.</Text>}
     {live.map(r => <View key={r.id} style={s.card}>{head(r)}<Text style={r.status === 'Reserved' ? s.err : s.ok}>{label[r.status]}</Text>
       {r.status === 'Reserved' && <>{r.seconds_left != null && <Countdown secs={r.seconds_left} onEnd={load} />}<Btn t="Pay now" onPress={() => open('pay', r)} /></>}
       {r.status === 'Paid' && <Btn t="Show e-ticket" onPress={() => open('ticket', r)} />}
-      <View style={s.row}><Link t="Track vehicle" onPress={() => open('track', r)} />{r.status === 'Reserved' && <Link danger t="Cancel" onPress={() => call('/api/reservations/' + r.id, 'DELETE').then(load)} />}</View></View>)}
+      <View style={s.row}><Link t="Track vehicle" onPress={() => open('track', r)} />{r.status === 'Reserved' && <ConfirmLink label="Cancel" onConfirm={() => call('/api/reservations/' + r.id, 'DELETE').then(load)} />}</View></View>)}
     {past.length > 0 && <View style={s.row}><Link t={showPast ? 'Hide past trips' : `Show past trips (${past.length})`} onPress={() => setShowPast(!showPast)} /></View>}
     {showPast && past.map(r => <View key={r.id} style={s.card}>{head(r)}<Text style={s.mut}>{pastLabel(r)}</Text></View>)}</>);
 }
@@ -350,10 +352,10 @@ function Pay({ call, rsv, onPaid }) { // SANDBOX gateway (test mode, no real mon
   return (<><Text style={s.h}>Pay {peso(rsv.fare)}</Text><Text style={s.mut}>{rsv.origin} → {rsv.destination} · Seat {rsv.seat_no}</Text>
     {!!msg && <Text style={s.err}>{msg}</Text>}
     <Pills items={[['GCash', 'GCash'], ['QR Ph', 'QR Ph']]} value={method} onPick={m => { setMsg(''); setMethod(m); }} />
-    <View style={s.card}><Text style={s.b}>Scan to pay with {method}</Text>
+      <View style={s.card}><Text style={s.b}>Test payment with {method}</Text>
       <Text style={s.mut}>{pay ? `Ref ${pay.reference} · ${peso(pay.amount)} · test mode, no real money` : 'Preparing your QR code…'}</Text>
       <View style={{ alignItems: 'center', justifyContent: 'center', marginVertical: 10, height: 200 }}>{pay && pay.qr ? <Image source={{ uri: pay.qr }} style={{ width: 200, height: 200 }} /> : null}</View>
-      <Text style={s.mut}>After you scan, tap "Approve payment". Nothing is paid until you do.</Text>
+      <Text style={s.mut}>Test mode: you don't need to scan. Tap "Approve payment". Nothing is paid until you do.</Text>
       <Btn t="Approve payment (test mode)" off={!pay || busy} onPress={() => finish('success')} />
       <Btn ghost t="Decline" off={!pay || busy} onPress={() => finish('failed')} /></View></>);
 }
