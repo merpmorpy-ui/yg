@@ -127,13 +127,14 @@ export default function App() {
 }
 
 // Common layout of every logged-in screen: title, tabs, scrolling area, and a log-out confirmation.
-function Shell({ user, onLogout, tabs, tab, setTab, back, children }) { // phone-sized column, tabs on top, back button, logout asks first
+function Shell({ user, onLogout, tabs, tab, setTab, back, overlay, children }) { // phone-sized column, tabs on top, back button, logout asks first
   const [askOut, setAskOut] = useState(false);
   return (<SafeAreaView style={s.page}><View style={s.frame}>
     <View style={s.top}><View><Text style={s.title}>Student PUV</Text><Text style={s.mut}>{user.name} · {user.role}</Text></View><Link t="Log out" onPress={() => setAskOut(true)} /></View>
     <View style={s.tabs}>{tabs.map(([k, l]) => <TouchableOpacity key={k} style={[s.tab, tab === k && s.tabOn]} onPress={() => setTab(k)}><Text style={tab === k ? s.tabTxtOn : s.tabTxt}>{l}</Text></TouchableOpacity>)}</View>
     {back !== undefined && <View style={{ minHeight: 34, paddingHorizontal: 16, justifyContent: 'center' }}>{!!back && <Link t="← Back" onPress={back} />}</View>}
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 16, paddingBottom: 40 }}>{children}</ScrollView>
+    {overlay}
     <Modal transparent animationType="fade" visible={askOut} onRequestClose={() => setAskOut(false)}>
       <View style={s.overlay}><View style={s.dialog}><Text style={s.h}>Log out?</Text><Text style={s.mut}>You will need to sign in again to use the app.</Text>
         <Btn ghost t="Stay signed in" onPress={() => setAskOut(false)} /><Btn t="Log out" onPress={() => { setAskOut(false); onLogout(); }} /></View></View></Modal>
@@ -141,13 +142,37 @@ function Shell({ user, onLogout, tabs, tab, setTab, back, children }) { // phone
 }
 
 // ================= STUDENT =================
+
+function Reminders({ call, onOpen }) {
+  const [d, load] = useLoad(call, '/api/reminders'), [gone, setGone] = useState({}), [fired] = useState(() => ({})), [later, setLater] = useState(false);
+  const canNote = Platform.OS === 'web' && typeof Notification !== 'undefined', [perm, setPerm] = useState(canNote ? Notification.permission : 'unsupported');
+  useLive(load, 15000);
+  const items = d ? d.items : [];
+  const msg = x => x.state === 'soon' ? [`Your vehicle leaves in ${x.mins} min`, `${x.at} · ${x.origin} → ${x.destination} · ${x.plate} · Seat ${x.seat_no}`]
+    : x.state === 'due' ? ['Departure time reached', `${x.at} · ${x.origin} → ${x.destination}. Waiting for the driver to start the trip.`]
+    : ['Your vehicle has left', `${x.origin} → ${x.destination} · ${x.plate}. Open My trips to track it.`];
+  useEffect(() => { // optional device notification, once for each reminder
+    if (perm !== 'granted') return;
+    items.forEach(x => { const k = `${x.id}:${x.state}`; if (fired[k]) return; fired[k] = true; try { const [title, body] = msg(x); new Notification(title, { body }); } catch (e) { /* some phones only allow notifications from an installed app */ } });
+  }, [d, perm]);
+  const show = items.find(x => !gone[`${x.id}:${x.state}`]), ask = canNote && perm === 'default' && !later && !!d && d.upcoming > 0 && !show;
+  if (!show && !ask) return null;
+  return (<View pointerEvents="box-none" style={{ position: 'absolute', left: 12, right: 12, bottom: 12, zIndex: 20 }}>
+    <View style={[s.card, { marginBottom: 0, borderWidth: 1, borderColor: '#0f766e' }]}>
+      {show ? <><Text style={s.b}>{msg(show)[0]}</Text><Text style={s.mut}>{msg(show)[1]}</Text>
+        <View style={s.row}><Link t="My trips" onPress={onOpen} /><Link t="Dismiss" onPress={() => setGone({ ...gone, [`${show.id}:${show.state}`]: true })} /></View></>
+      : <><Text style={s.b}>Get a notification before your trip leaves?</Text><Text style={s.mut}>Your browser will ask once. The reminders still show in the app without it.</Text>
+        <View style={s.row}><Link t="Turn on" onPress={() => Notification.requestPermission().then(setPerm)} /><Link t="Not now" onPress={() => setLater(true)} /></View></>}
+    </View></View>);
+}
 // Student screens: Book a seat (search, seat map) and My trips (pay, ticket, track).
 function Student({ call, user, onLogout }) {
   const [screen, setScreen] = useState('search'), [trail, setTrail] = useState([]), [route, setRoute] = useState(null), [trip, setTrip] = useState(null), [rsv, setRsv] = useState(null);
   const go = (k, replace) => { if (!replace) setTrail(t => [...t.slice(-9), screen]); setScreen(k); }; // forward: remember where we came from (replace = do not remember this screen)
   const open = (k, r, replace) => { setRsv(r); go(k, replace); }, tab = ['search', 'seats'].includes(screen) ? 'search' : 'history';
   const back = trail.length ? () => { setScreen(trail[trail.length - 1]); setTrail(trail.slice(0, -1)); } : null;
-  return (<Shell user={user} onLogout={onLogout} tab={tab} setTab={k => { setTrail([]); setScreen(k); }} back={back} tabs={[['search', 'Book a seat'], ['history', 'My trips']]}>
+  return (<Shell user={user} onLogout={onLogout} tab={tab} setTab={k => { setTrail([]); setScreen(k); }} back={back} tabs={[['search', 'Book a seat'], ['history', 'My trips']]}
+    overlay={<Reminders call={call} onOpen={() => { setTrail([]); setScreen('history'); }} />}>
     {screen === 'search' && <Explore call={call} pick={(r, t) => { setRoute(r); setTrip(t); go('seats'); }} />}
     {screen === 'seats' && <Seats call={call} route={route} trip={trip} done={r => r ? open('confirm', r, true) : go('history', true)} />}
     {screen === 'confirm' && <Confirm rsv={rsv} open={open} go={k => go(k, true)} />}
@@ -172,24 +197,26 @@ function Explore({ call, pick }) { // 1) where to  2) choose the vehicle  3) dep
     return () => S().off('location', on);
   }, [trips]);
   if (!r) return <Text style={s.mut}>{err || 'Loading…'}</Text>;
-  const closed = x => x.status === 'Ended' || (x.status === 'Scheduled' && x.late); // finished, or its departure time has passed without leaving
+  const closed = x => x.status === 'Ended' || !!x.late; // finished, or its departure time has passed: it cannot be chosen
   const list = trips || [], vehs = [...new Map(list.map(x => [x.vehicle_id, x])).values()].sort((a, b) => String(a.plate).localeCompare(String(b.plate))); // the vehicles that run this route today, always in the same order
   const veh = vehs.find(x => x.vehicle_id === vehId) || vehs.find(x => list.some(y => y.vehicle_id === x.vehicle_id && !closed(y))) || vehs[0];
-  const mine = veh ? list.filter(x => x.vehicle_id === veh.vehicle_id).sort((a, b) => String(a.depart_time).localeCompare(String(b.depart_time))) : [], t = mine.find(x => x.id === slotId) || mine.find(x => !closed(x)), left = t ? t.capacity - t.taken : 0, busList = Object.values(buses);
+  const mine = veh ? list.filter(x => x.vehicle_id === veh.vehicle_id).sort((a, b) => String(a.depart_time).localeCompare(String(b.depart_time))) : [], t = mine.find(x => x.id === slotId && !closed(x)) || mine.find(x => !closed(x)), left = t ? t.capacity - t.taken : 0, busList = Object.values(buses);
+  const passed = mine.length > 0 && !t; // every time of this vehicle has passed
   return (<><Text style={s.h}>Where are you going?</Text>
     <Pills items={sorted.map(x => [x.id, `${x.origin} → ${x.destination} · ${x.vehicle_type}`])} value={r.id} onPick={id => { setSelId(id); setVehId(null); setSlotId(null); }} />
+    <DiscountCard call={call} />
     <View style={s.card}><Text style={s.b}>Choose your vehicle</Text>
       {!vehs.length && <Text style={s.mut}>No vehicle is scheduled on this route today.</Text>}
       <Pills items={vehs.map(x => [x.vehicle_id, `${x.plate} · ${x.vehicle_type}`])} value={veh ? veh.vehicle_id : null} onPick={id => { setVehId(id); setSlotId(null); }} />
       <View style={{ minHeight: 22 }}>{veh && <Text style={s.mut}>Driver: {veh.driver_name || 'not assigned yet'} · {veh.capacity} seats</Text>}</View>
       <Text style={[s.b, { marginTop: 12 }]}>Pick a departure time</Text>
-      <View style={s.pills}>{mine.map(x => <TouchableOpacity key={x.id} disabled={closed(x)} style={[s.pill, t && t.id === x.id && s.pillOn, closed(x) && { opacity: 0.4 }]} onPress={() => setSlotId(x.id)}>
-        <Text style={[t && t.id === x.id ? s.pillTxtOn : s.pillTxt, { fontWeight: '600' }]}>{hm(x.depart_time)}</Text></TouchableOpacity>)}</View>
+      <View style={s.pills}>{mine.map(x => <TouchableOpacity key={x.id} disabled={closed(x)} style={[s.pill, t && t.id === x.id && s.pillOn, closed(x) && { backgroundColor: '#e5e7eb', borderColor: '#e5e7eb' }]} onPress={() => { if (!closed(x)) setSlotId(x.id); }}>
+        <Text style={[t && t.id === x.id ? s.pillTxtOn : s.pillTxt, { fontWeight: '600' }, closed(x) && { color: '#9ca3af' }]}>{hm(x.depart_time)}</Text></TouchableOpacity>)}</View>
       <View style={{ minHeight: 48 }}>
-        {!!mine.length && !t && <Text style={s.err}>No more departures today for this vehicle.</Text>}
-        {t && closed(t) && <Text style={s.err}>{t.status === 'Ended' ? 'This trip has finished.' : 'This departure time has already passed.'}</Text>}
-        {t && !closed(t) && <Text style={left ? s.ok : s.err}>{t.status === 'Ongoing' ? 'On the way · ' : ''}{left ? `${left} of ${t.capacity} seats left` : 'Full'}</Text>}
-        {t && buses[t.id] && <Text style={s.b}>This vehicle arrives in about {buses[t.id].etaMin} min</Text>}
+        {passed && <Text style={s.err}>All departure times of this vehicle have passed today.</Text>}
+        {!!mine.some(closed) && !passed && <Text style={s.mut}>Grey times have already passed.</Text>}
+        {t && <Text style={left ? s.ok : s.err}>{left ? `${left} of ${t.capacity} seats left` : 'Full'}</Text>}
+        {t && buses[t.id] && <Text style={s.b}>Reaches {r.destination} in about {buses[t.id].etaMin} min</Text>}
       </View>
       <View style={[s.rowBetween, { marginTop: 12 }]}><View><Text style={s.mut}>You pay</Text><Text style={s.fare}>{peso(r.discount ? r.my_fare : r.fare)}</Text></View><Text style={s.mut}>{r.vehicle_type} · {r.km} km</Text></View>
       <View style={{ minHeight: 36 }}><Text style={s.mut}>Regular {peso(r.fare)} · Student {peso(r.student_fare)}{r.discount ? ' · discount applied' : ''}. The final fare follows the distance you travel.</Text></View>
@@ -197,7 +224,7 @@ function Explore({ call, pick }) { // 1) where to  2) choose the vehicle  3) dep
     {busList.length > 0 && !showMap && <ProgressLine route={r} buses={busList} />}
     {Platform.OS === 'web' && <View style={s.row}><Link t={showMap ? 'Hide map' : 'Show route map'} onPress={() => setShowMap(!showMap)} /></View>}
     {showMap && Platform.OS === 'web' && <RouteMap route={r} buses={busList} />}
-    <DiscountCard call={call} /></>);
+    </>);
 }
 
 // Student discount box: apply with school and student ID (the admin approves) or see the status.
@@ -270,10 +297,11 @@ function Seats({ call, route, trip, done }) { // seat vacancy updates live when 
   if (!d) return <Text style={s.mut}>Loading…</Text>;
   const reserve = () => call('/api/reservations', 'POST', { tripId: trip.id, seat }).then(() => call('/api/reservations').then(list => done(list.find(x => x.trip_id === trip.id && x.seat_no === seat && x.status === 'Reserved')))).catch(e => { setMsg(e.message); setSeat(null); load(); });
   return (<><Text style={s.h}>Pick a seat · {hm(trip.depart_time)}</Text>
+    <Text style={s.b}>{route.origin} → {route.destination} · {trip.plate}</Text>
     <Text style={s.mut}>Estimated fare {peso(route.my_fare)} · {d.type} · pay within 10 minutes or the seat is released.</Text>
     {!!msg && <Text style={s.err}>{msg}</Text>}
     <SeatMap type={d.type} capacity={d.capacity} onTap={n => { if (!d.taken.includes(n)) setSeat(n); }} look={n => d.taken.includes(n) ? [s.taken, C.mute] : seat === n ? [s.pick, '#fff'] : [null, C.ink]} />
-    <View style={s.row}><Text style={s.mut}>□ free</Text><Text style={s.mut}>▩ taken</Text><Text style={s.b}>■ your seat</Text></View>
+    <View style={s.row}>{[['Free', null], ['Taken', s.taken], ['Your seat', s.pick]].map(([label, look]) => <View key={label} style={{ flexDirection: 'row', alignItems: 'center', marginRight: 12 }}><View style={[s.seat, look, { width: 18, height: 18, marginRight: 6 }]} /><Text style={s.mut}>{label}</Text></View>)}</View>
     {seat && <Text style={[s.b, { marginTop: 8 }]}>Seat {seat}: {seatInfo(d.type, d.capacity, seat)}</Text>}
     <Btn off={!seat} t={seat ? `Reserve seat ${seat} · ${peso(route.my_fare)}` : 'Select a seat'} onPress={reserve} /></>);
 }
@@ -291,37 +319,45 @@ function Confirm({ rsv, open, go }) { // shown right after reserving: reference 
 // "My trips": active reservations first (pay, show ticket, track, cancel), past trips on request.
 function History({ call, open }) { // active reservations first with ONE clear action; past trips are one tap away
   const [d, load] = useLoad(call, '/api/reservations'), [showPast, setShowPast] = useState(false);
-  const label = { Reserved: 'Waiting for payment', Paid: 'Paid. Ready to board', Boarded: 'On board', Alighted: 'Completed', NoShow: 'Missed pickup', Cancelled: 'Cancelled' };
-  const live = (d || []).filter(r => ['Reserved', 'Paid', 'Boarded'].includes(r.status)), past = (d || []).filter(r => !live.includes(r));
+  useLive(load, 10000);
+  const label = { Reserved: 'Waiting for payment', Paid: 'Paid. Ready to board', Boarded: 'On board', Alighted: 'Completed', NoShow: 'Missed trip', Cancelled: 'Cancelled' };
+  const live = (d || []).filter(r => ['Reserved', 'Paid', 'Boarded'].includes(r.status) && r.trip_status !== 'Ended'), past = (d || []).filter(r => !live.includes(r)); // a trip that has ended is never "current"
+  const pastLabel = r => (r.status === 'Cancelled' && r.cancel_reason === 'expired' ? 'Expired (not paid in 10 minutes)' : ['Reserved', 'Paid'].includes(r.status) ? 'Trip ended without boarding' : r.status === 'Boarded' ? 'Trip ended' : label[r.status]) + (r.pay_status === 'Refund due' ? ' · Refund due' : '');
   const head = r => <><Text style={s.b}>{r.origin} → {r.destination}</Text><Text style={s.mut}>{r.trip_day} {hm(r.depart_time)} · Seat {r.seat_no} · {peso(r.fare)}</Text></>;
   return (<><Text style={s.h}>My trips</Text>{d && !d.length && <Text style={s.mut}>No reservations yet. Tap "Book a seat" to start.</Text>}
     {live.map(r => <View key={r.id} style={s.card}>{head(r)}<Text style={r.status === 'Reserved' ? s.err : s.ok}>{label[r.status]}</Text>
       {r.status === 'Reserved' && <>{r.seconds_left != null && <Countdown secs={r.seconds_left} onEnd={load} />}<Btn t="Pay now" onPress={() => open('pay', r)} /></>}
       {r.status === 'Paid' && <Btn t="Show e-ticket" onPress={() => open('ticket', r)} />}
-      <View style={s.row}><Link t="Track vehicle" onPress={() => open('track', r)} />{r.status === 'Reserved' && <Link danger t="Cancel" onPress={() => call('/api/reservations/' + r.id, 'DELETE').then(load)} />}</View></View>)}
+      <View style={s.row}><Link t="Track vehicle" onPress={() => open('track', r)} />{r.status === 'Reserved' && <ConfirmLink label="Cancel" onConfirm={() => call('/api/reservations/' + r.id, 'DELETE').then(load)} />}</View></View>)}
     {past.length > 0 && <View style={s.row}><Link t={showPast ? 'Hide past trips' : `Show past trips (${past.length})`} onPress={() => setShowPast(!showPast)} /></View>}
-    {showPast && past.map(r => <View key={r.id} style={s.card}>{head(r)}<Text style={s.mut}>{r.status === 'Cancelled' && r.cancel_reason === 'expired' ? 'Expired (not paid in 10 minutes)' : label[r.status]}</Text></View>)}</>);
+    {showPast && past.map(r => <View key={r.id} style={s.card}>{head(r)}<Text style={s.mut}>{pastLabel(r)}</Text></View>)}</>);
 }
 
 // SANDBOX payment screen (test mode, no real money): choose GCash or QR Ph, then approve or decline.
-function Pay({ call, rsv, onPaid }) { // SANDBOX gateway (test mode, no real money)
-  const [method, setMethod] = useState('GCash'), [pay, setPay] = useState(null), [msg, setMsg] = useState(''), [paid, setPaid] = useState(false);
-  useEffect(() => {
-    let alive = true, timer = null; setPay(null); setMsg('');
-    call('/api/payments/checkout', 'POST', { reservationId: rsv.id, method }).then(p => { // the QR code shows as soon as the checkout is ready
-      if (!alive) return; setPay(p);
-      timer = setTimeout(() => call('/api/payments/sandbox/' + p.reference, 'POST', { result: 'success' }).then(() => { if (alive) { setPaid(true); if (onPaid) onPaid(); } }).catch(e => { if (alive) setMsg(e.message); }), 5000); // test mode: the payment is confirmed by itself after 5 seconds
-    }).catch(e => { if (alive) setMsg(e.message); });
-    return () => { alive = false; clearTimeout(timer); };
-  }, [method, rsv.id]);
+function Pay({ call, rsv, onPaid }) { // SANDBOX gateway (test mode, no real money): the QR code shows at once, and NOTHING is approved until the student taps Approve
+  const [method, setMethod] = useState('GCash'), [pay, setPay] = useState(null), [msg, setMsg] = useState(''), [paid, setPaid] = useState(false), [busy, setBusy] = useState(false), [tries, setTries] = useState(0);
+  useEffect(() => { // opening the screen (or changing the method, or declining) only creates a checkout and its QR code; it never marks anything paid
+    let alive = true; setPay(null);
+    call('/api/payments/checkout', 'POST', { reservationId: rsv.id, method }).then(p => { if (alive) setPay(p); }).catch(e => { if (alive) setMsg(e.message); });
+    return () => { alive = false; };
+  }, [method, rsv.id, tries]);
+  const finish = result => { // result 'success' = the student approved the payment; anything else = declined
+    if (!pay || busy) return; setBusy(true); setMsg('');
+    call('/api/payments/sandbox/' + pay.reference, 'POST', { result }).then(r => {
+      setBusy(false);
+      if (r.ok) { setPaid(true); if (onPaid) onPaid(); } else { setMsg('Payment declined. A new QR code was made, so you can try again.'); setTries(n => n + 1); }
+    }).catch(e => { setBusy(false); setMsg(e.message); });
+  };
   if (paid) return (<><Text style={s.ok}>Payment received. Here is your e-ticket:</Text><Ticket call={call} rsv={rsv} /></>);
   return (<><Text style={s.h}>Pay {peso(rsv.fare)}</Text><Text style={s.mut}>{rsv.origin} → {rsv.destination} · Seat {rsv.seat_no}</Text>
     {!!msg && <Text style={s.err}>{msg}</Text>}
-    <Pills items={[['GCash', 'GCash'], ['QR Ph', 'QR Ph']]} value={method} onPick={setMethod} />
-    <View style={s.card}><Text style={s.b}>Scan to pay with {method}</Text>
+    <Pills items={[['GCash', 'GCash'], ['QR Ph', 'QR Ph']]} value={method} onPick={m => { setMsg(''); setMethod(m); }} />
+      <View style={s.card}><Text style={s.b}>Test payment with {method}</Text>
       <Text style={s.mut}>{pay ? `Ref ${pay.reference} · ${peso(pay.amount)} · test mode, no real money` : 'Preparing your QR code…'}</Text>
       <View style={{ alignItems: 'center', justifyContent: 'center', marginVertical: 10, height: 200 }}>{pay && pay.qr ? <Image source={{ uri: pay.qr }} style={{ width: 200, height: 200 }} /> : null}</View>
-      <View style={{ minHeight: 20 }}>{!!pay && !msg && <Text style={s.mut}>Waiting for your payment…</Text>}</View></View></>);
+      <Text style={s.mut}>Test mode: you don't need to scan. Tap "Approve payment". Nothing is paid until you do.</Text>
+      <Btn t="Approve payment (test mode)" off={!pay || busy} onPress={() => finish('success')} />
+      <Btn ghost t="Decline" off={!pay || busy} onPress={() => finish('failed')} /></View></>);
 }
 
 // Shows the QR e-ticket the driver scans when the student boards.
@@ -493,6 +529,7 @@ function Overview({ call }) { // today at a glance; the money part follows the p
         <Text style={s.mut}>{r.origin} → {r.destination} · {hm(r.depart_time)} · {peso(r.fare)}</Text></View><Text style={s.mut}>{r.status}{r.pay_status ? ' · paid' : ''}</Text></View>)}</>}</>);
 }
 
+
 // Admin: schedules the outbound AND return trips of one vehicle on one route (round trips) in one step; the return route is added if needed.
 function RoundTrips({ call, done }) {
   const [vs] = useLoad(call, '/api/admin/vehicles'), [routes] = useLoad(call, '/api/routes');
@@ -512,7 +549,6 @@ function RoundTrips({ call, done }) {
 function Routes({ call }) { // routes first: one short card per route; the fare rules are a one-line summary at the bottom
   const [routes, loadR] = useLoad(call, '/api/routes'), [vs, loadV] = useLoad(call, '/api/admin/vehicles'), [adding, setAdding] = useState(false), [rounds, setRounds] = useState(false);
   useLive(loadR, 15000); useLive(loadV, 15000);
-
   const [q, setQ] = useState(''), [type, setType] = useState('all'), [n, more, reset] = useMore();
   const all = routePairs(routes), types = [...new Set(all.map(g => g.type))];
   const list = all.filter(g => (type === 'all' || g.type === type) && hit(q, g.a, g.b, g.type));
@@ -530,16 +566,17 @@ function Routes({ call }) { // routes first: one short card per route; the fare 
 }
 
 // Admin: shows and edits how fares are worked out (minimum fare, price per km, discounts, rounding).
-function FareRules({ call, reload }) { // how fares are worked out (applies to every route)
+function FareRules({ call, reload }) { // how fares are worked out (applies to every route), and how early students are reminded
   const cfg = useContext(Cfg), [open, setOpen] = useState(false), [f, setF] = useState(null), [msg, setMsg] = useState('');
-  useEffect(() => { setF({ student_discount: String(cfg.student_discount), senior_discount: String(cfg.senior_discount), min_fare: String(cfg.min_fare), base_km: String(cfg.base_km), per_km: String(cfg.per_km), rounding: cfg.rounding }); }, [cfg]);
-  const save = () => call('/api/admin/settings', 'PUT', f).then(() => { setMsg('Saved. New fares apply right away.'); reload(); }).catch(e => setMsg(e.message));
+  useEffect(() => { setF({ student_discount: String(cfg.student_discount), senior_discount: String(cfg.senior_discount), min_fare: String(cfg.min_fare), base_km: String(cfg.base_km), per_km: String(cfg.per_km), rounding: cfg.rounding, reminder_min: String(cfg.reminder_min == null ? 10 : cfg.reminder_min) }); }, [cfg]);
+  const save = () => call('/api/admin/settings', 'PUT', f).then(() => { setMsg('Saved. New fares and reminders apply right away.'); reload(); }).catch(e => setMsg(e.message));
   const num = (k, lbl) => <><Text style={s.lbl}>{lbl}</Text><Field keyboardType="numeric" value={f[k]} onChangeText={v => setF({ ...f, [k]: v })} /></>;
   const fc = f && { min_fare: +f.min_fare || 0, base_km: +f.base_km || 0, per_km: +f.per_km || 0, rounding: f.rounding }, ex = km => peso(fareCalc(km, 0, fc));
   return (<View style={[s.card, { marginTop: 8 }]}><View style={s.rowBetween}><Text style={s.b}>How fares work</Text><Link t={open ? 'Close' : 'Change'} onPress={() => setOpen(!open)} /></View>
-    <Text style={s.mut}>{peso(cfg.min_fare)} for the first {cfg.base_km} km, then {peso(cfg.per_km)} for each extra km. Student discount {cfg.student_discount}%, senior/PWD {cfg.senior_discount}%.</Text>
+    <Text style={s.mut}>{peso(cfg.min_fare)} for the first {cfg.base_km} km, then {peso(cfg.per_km)} for each extra km. Student discount {cfg.student_discount}%, senior/PWD {cfg.senior_discount}%. Students are reminded {cfg.reminder_min == null ? 10 : cfg.reminder_min} min before departure.</Text>
     {open && f && <View>{num('min_fare', 'Minimum fare (₱)')}{num('base_km', 'Kilometres covered by the minimum fare')}{num('per_km', 'Price for each extra km (₱)')}{num('student_discount', 'Student discount (%)')}{num('senior_discount', 'Senior / PWD discount (%)')}
       <Text style={s.lbl}>Rounding</Text><Pills items={[['ceil', 'Round up'], ['nearest', 'Nearest peso'], ['none', 'Centavos']]} value={f.rounding} onPick={k => setF({ ...f, rounding: k })} />
+      {num('reminder_min', 'Remind students before departure (minutes, 1 to 60)')}
       <Text style={[s.b, { marginTop: 10 }]}>Example: 4 km {ex(4)} · 10 km {ex(10)} · 20 km {ex(20)}</Text>{!!msg && <Text style={s.mut}>{msg}</Text>}<Btn t="Save" onPress={save} /></View>}</View>);
 }
 // Admin: creates a route from two terminals and a vehicle type.
