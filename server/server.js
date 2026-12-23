@@ -19,7 +19,8 @@ const SECRET = process.env.JWT_SECRET || 'dev-secret-change-me', SPEED_KMH = 25;
 const E = process.env;
 // Database connection pool (MySQL). The session time zone is set to Philippine time.
 const pool = mysql.createPool({ host: E.DB_HOST || E.MYSQLHOST || 'localhost', port: +(E.DB_PORT || E.MYSQLPORT || 3306), user: E.DB_USER || E.MYSQLUSER || 'root',
-  password: E.DB_PASS || E.MYSQLPASSWORD || '', database: E.DB_NAME || E.MYSQLDATABASE || 'puv_reservation' });
+  password: E.DB_PASS || E.MYSQLPASSWORD || '', database: E.DB_NAME || E.MYSQLDATABASE || 'puv_reservation',
+  ssl: E.DB_SSL === '1' ? { minVersion: 'TLSv1.2' } : undefined });
 pool.pool.on('connection', c => c.query(`SET time_zone = '${E.TZ_OFFSET || '+08:00'}'`)); // a hosted database runs on UTC: keep "today", departure times and the 10-minute hold on Philippine time
 // q(sql, values) runs one SQL query with ? placeholders (this is what prevents SQL injection) and returns the rows.
 const q = async (sql, p = []) => (await pool.query(sql, p))[0];
