@@ -220,7 +220,7 @@ function Explore({ call, pick }) { // 1) where to  2) choose the vehicle  3) dep
       </View>
       <View style={[s.rowBetween, { marginTop: 12 }]}><View><Text style={s.mut}>You pay</Text><Text style={s.fare}>{peso(r.discount ? r.my_fare : r.fare)}</Text></View><Text style={s.mut}>{r.vehicle_type} · {r.km} km</Text></View>
       <View style={{ minHeight: 36 }}><Text style={s.mut}>Regular {peso(r.fare)} · Student {peso(r.student_fare)}{r.discount ? ' · discount applied' : ''}. The final fare follows the distance you travel.</Text></View>
-      <Btn t="Choose a seat" off={!t || !left} onPress={() => pick(r, t)} /></View>
+      <Btn t="Choose a seat" off={!t || closed(t) || !left} onPress={() => pick(r, t)} /></View>
     {busList.length > 0 && !showMap && <ProgressLine route={r} buses={busList} />}
     {Platform.OS === 'web' && <View style={s.row}><Link t={showMap ? 'Hide map' : 'Show route map'} onPress={() => setShowMap(!showMap)} /></View>}
     {showMap && Platform.OS === 'web' && <RouteMap route={r} buses={busList} />}
@@ -426,6 +426,7 @@ function Crew({ call, user, onLogout }) {
   </Shell>);
 }
 
+
 // Crew seat map: mark walk-ins, board or drop passengers, see live fares of those on board.
 function SeatManager({ call, trip }) { // tap free seats = walk-in passengers (cash); tap an occupied seat = board / get off. Every fare follows the distance that passenger travels.
   const cfg = useContext(Cfg), PX = PAX(cfg);
@@ -630,6 +631,8 @@ function RouteRow({ call, g, vs, reload }) { // one card per back-and-forth pair
       <Btn t={`Add the ${time} departure`} off={!onRoute.length} onPress={addTrip} /><View style={s.row}><ConfirmLink label="Delete this route (both directions)" onConfirm={del} /></View></View>}
     {!!msg && <Text style={s.mut}>{msg}</Text>}</View>);
 }
+
+
 
 // Admin vehicles: list and add.
 function Vehicles({ call }) { // one short card per vehicle; everything else opens under "Manage"

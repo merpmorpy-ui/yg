@@ -149,7 +149,6 @@ async function expireUnpaid() { // frees every seat reserved but not paid within
   [...new Set(rows.map(r => r.trip_id))].forEach(t => io.to('trip:' + t).emit('seats', { tripId: t }));
 }
 // Creates today's trips from the schedules and closes yesterday's, so every day starts with empty seats.
-
 let planning = null; // only one planning run at a time
 function generateToday() { // DAILY RESET + DISPATCH: closes old trips, then gives every departure time of today a trip with the best vehicle
   if (!planning) planning = planDay().finally(() => { planning = null; });
@@ -195,6 +194,7 @@ async function planDay() {
   for (const m of made) await q('INSERT IGNORE INTO trips(schedule_id,route_id,vehicle_id,depart_time,trip_date) VALUES(?,?,?,?,CURDATE())', m);
   if (made.length) io.emit('trips', {});
 }
+
 
 // Creates the login token (valid 12 hours) and the small user record the app keeps.
 const sign = u => ({ token: jwt.sign({ id: u.id, role: u.role, name: u.name }, SECRET, { algorithm: 'HS256', expiresIn: '12h' }), user: { id: u.id, name: u.name, role: u.role } });
@@ -913,6 +913,10 @@ app.post('/api/admin/routes', admin, wrap(async (req, res) => { // a route = ori
   warmRoads().catch(() => {}); // fetch and cache the road paths of the new routes (free OSRM requests)
   res.json({ ok: true, ids });
 }));
+// 1 = real time. 10 = a ride that would take 30 minutes takes 3, so a demo is watchable. Change it here.
+const RUN_SPEEDUP = 4; 
+const runs = {};        // trip id -> a started trip whose vehicle is driving the route
+let runBusy = false, runDay = '';
 
 // ---- AUTOMATIC SIMULATION (demo). When a scheduled departure time arrives, the vehicle runs its route by itself with its assigned driver, at a random 30-50 km/h (sped up by a multiplier),
 // paid students are boarded at departure and random walk-in passengers board and get off along the way; the trip ends at the destination and the vehicle waits before its next (return) trip.
