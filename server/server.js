@@ -918,13 +918,6 @@ const RUN_SPEEDUP = 4;
 const runs = {};        // trip id -> a started trip whose vehicle is driving the route
 let runBusy = false, runDay = '';
 
-// ---- AUTOMATIC SIMULATION (demo). When a scheduled departure time arrives, the vehicle runs its route by itself with its assigned driver, at a random 30-50 km/h (sped up by a multiplier),
-// paid students are boarded at departure and random walk-in passengers board and get off along the way; the trip ends at the destination and the vehicle waits before its next (return) trip.
-// It uses the same position, fare and settlement code as a real trip. A real crew can still start or end trips by hand.
-// Settings of the automatic simulation (on/off, speed multiplier, walk-ins per trip, wait between trips).
-const RUN_SPEEDUP = 10; // 1 = real time. 10 = a ride that would take 30 minutes takes 3, so a demo is watchable. Change it here.
-const runs = {};        // trip id -> a started trip whose vehicle is driving the route
-let runBusy = false, runDay = '';
 
 function pointAt(P, cum, d) { // the point d km from the start of the route
   if (d <= 0) return P[0]; if (d >= cum[cum.length - 1]) return P[P.length - 1];
